@@ -13,8 +13,7 @@ Currently the only coverage formats supported by fastcov are:
 - fastcov json format
 - lcov info format
 - sonarqube xml format (via [utility](utils/) script)
-
-Note that cobertura xml is not currently supported by fastcov, but can still be achieved by converting lcov info format using [lcov_cobertura.py](https://github.com/eriwen/lcov-to-cobertura-xml).
+- cobertura xml format (via [utility](utils/) script)
 
 A few prerequisites apply before you can run fastcov:
 
@@ -118,6 +117,27 @@ This script is useful for 2 purposes. It can be used to print out a coverage sum
 - [fastcov_to_sonarqube](utils/fastcov_to_sonarqube.py)
 
 This script will convert a provided fastcov JSON file to the Sonar [generic test coverage](https://docs.sonarqube.org/latest/analysis/generic-test/) XML format.
+
+- [fastcov_lcov_to_cobertura](utils/fastcov_lcov_to_cobertura.py)
+
+This script converts a fastcov lcov tracefile into Cobertura XML that GitLab can read. fastcov writes absolute paths and one record block per test name, which the usual `lcov_cobertura` converter mishandles, so this one merges those blocks and rewrites the paths relative to the repository root.
+
+For a line-only GitLab report, omit branch collection flags and pass the resulting `.info` file directly to the converter:
+
+```bash
+$ ./fastcov.py --lcov -o coverage.info
+$ ./utils/fastcov_lcov_to_cobertura.py -i coverage.info -o coverage.xml --root "$CI_PROJECT_DIR" --summary --check
+```
+
+This is faster when branch coverage is not used. Keep `-b`/`-B` during collection when branch coverage is needed. The converter's `--no-branches` option still parses input branch records but suppresses branch statistics from both the XML and `--summary`.
+
+Use `-C` when combining JSON input, applying extra filtering or rescanning, or producing a reusable combined LCOV report. Otherwise, multiple compatible `.info` files for the same source/build can be passed directly:
+
+```bash
+$ ./utils/fastcov_lcov_to_cobertura.py -i coverage-part1.info coverage-part2.info -o coverage.xml --root "$CI_PROJECT_DIR" --summary --check
+```
+
+The converter's `--compact` option reduces the raw XML artifact size, but does not promise faster conversion.
 
 ## Benchmarks
 
