@@ -152,6 +152,42 @@ def test_dumpToLcovInfo_preserves_empty_branch_totals_and_record_order(tmp_path:
     )
 
 
+def test_dumpToJson_preserves_stdlib_bytes_for_legacy_and_bounded_records(
+    tmp_path: Path,
+) -> None:
+    source = "/src/é\\n.cpp"
+    input_payload = {"sources": {
+        source: {
+            'ordinary "test\\n': {
+                "lines": {"7": 2},
+                "functions": {"z\\\\fn\\\"": {"start_line": 7, "execution_count": 2}},
+                "branches": {"3": [1, 0]},
+            },
+            "legacy": {"functions": {"old": None}, "branches": {}, "lines": {}},
+            "oversized": {
+                "functions": {},
+                "branches": {"1": list(range(8_193))},
+                "lines": {},
+            },
+        },
+        "/src/following.cpp": {
+            "after\\\"test": {
+                "lines": {"99": 0},
+                "functions": {},
+                "branches": {},
+            },
+        },
+    }}
+    input_json = tmp_path / "input.json"
+    input_json.write_text(json.dumps(input_payload), encoding="utf-8")
+
+    combined = fastcov.parseAndCombine([str(input_json)])
+    output = tmp_path / "output.json"
+    fastcov.dumpToJson(combined, str(output))
+
+    assert output.read_bytes() == json.dumps(input_payload).encode()
+
+
 def test_dumpToLcovInfo_preserves_large_record_order_and_tails(tmp_path: Path) -> None:
     count = 2_101
     functions = {}

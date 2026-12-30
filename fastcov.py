@@ -118,6 +118,9 @@ GCOVS_SKIPPED: int = 0
 # entries is on the order of 64MB, which is the copy we no longer want to keep.
 PARTIAL_REPORT_ENTRY_BUDGET: Final = 300_000
 LCOV_RECORD_BATCH_SIZE: Final = 1_024
+JSON_RECORD_ENTRY_BUDGET: Final = 8_192
+JSON_FAST_FUNCTION_NAME_CHARS: Final = 64 << 10
+JSON_FAST_INT_BITS: Final = 64
 
 # Gcov Coverage File Extensions
 GCOV_GCNO_EXT: str = ".gcno"  # gcno = "[gc]ov [no]te"
@@ -1132,9 +1135,82 @@ def distillSource(
     return added
 
 
+def _jsonRecordIsFast(record: TestCoverage) -> bool:
+    if not isinstance(record, dict) or len(record) != 3:
+        return False
+    if not all(key in record for key in ("functions", "branches", "lines")):
+        return False
+    functions = record["functions"]
+    branches = record["branches"]
+    lines = record["lines"]
+    if not all(isinstance(value, dict) for value in (functions, branches, lines)):
+        return False
+    budget = len(functions) + len(branches) + len(lines)
+    if budget > JSON_RECORD_ENTRY_BUDGET:
+        return False
+    branch_slots = 0
+    for branch_line, branch in branches.items():
+        if not isinstance(branch_line, int) or branch_line.bit_length() > JSON_FAST_INT_BITS:
+            return False
+        if not isinstance(branch, list):
+            return False
+        branch_slots += len(branch)
+        if budget + branch_slots > JSON_RECORD_ENTRY_BUDGET:
+            return False
+        if any(not isinstance(count, int) or count.bit_length() > JSON_FAST_INT_BITS for count in branch):
+            return False
+    function_name_chars = 0
+    for function_name, function in functions.items():
+        if not isinstance(function_name, str):
+            return False
+        function_name_chars += len(function_name)
+        if function_name_chars > JSON_FAST_FUNCTION_NAME_CHARS:
+            return False
+        if not isinstance(function, dict) or len(function) != 2:
+            return False
+        if not all(key in function for key in ("start_line", "execution_count")):
+            return False
+        if any(not isinstance(value, int) or value.bit_length() > JSON_FAST_INT_BITS for value in function.values()):
+            return False
+    for line, count in lines.items():
+        if not isinstance(line, int) or line.bit_length() > JSON_FAST_INT_BITS:
+            return False
+        if not isinstance(count, int) or count.bit_length() > JSON_FAST_INT_BITS:
+            return False
+    return True
+
+
 def dumpToJson(intermediate: FastcovReport, output: str) -> None:
+    sources = intermediate.get("sources")
+    fast_path = list(intermediate) == ["sources"] and isinstance(sources, dict)
+    if fast_path:
+        fast_path = all(
+            isinstance(source, str)
+            and isinstance(tests, dict)
+            and all(isinstance(test_name, str) for test_name in tests)
+            for source, tests in sources.items()
+        )
     with open(output, "w") as f:
-        json.dump(intermediate, f)
+        if not fast_path:
+            json.dump(intermediate, f)
+            return
+        f.write('{"sources": {')
+        for source_index, (source_name, tests) in enumerate(sources.items()):
+            if source_index:
+                f.write(", ")
+            f.write(json.dumps(source_name))
+            f.write(": {")
+            for test_index, (test_name, record) in enumerate(tests.items()):
+                if test_index:
+                    f.write(", ")
+                f.write(json.dumps(test_name))
+                f.write(": ")
+                if _jsonRecordIsFast(record):
+                    f.write(json.dumps(record))
+                else:
+                    json.dump(record, f)
+            f.write("}")
+        f.write("}}")
 
 
 def getGcovFilterOptions(args: argparse.Namespace) -> GcovFilterOptions:
