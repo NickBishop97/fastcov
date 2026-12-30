@@ -568,7 +568,9 @@ def gcovWorker(
             setExitCode("bad_chunk_file")
             return
 
-        for i, line in enumerate(iter(p.stdout.readline, b'')):
+        i = -1
+        for line in iter(p.stdout.readline, b''):
+            i += 1
             try:
                 intermediate_json = cast(GcovJsonOutput, json.loads(line.decode(encoding)))
             except json.decoder.JSONDecodeError as e:
@@ -576,6 +578,8 @@ def gcovWorker(
                 logging.error(str(e))
                 setExitCode("bad_chunk_file")
                 continue
+            finally:
+                del line
 
             if "current_working_directory" not in intermediate_json:
                 gcda_name = os.path.basename(
@@ -591,6 +595,7 @@ def gcovWorker(
                 if args.use_gcno:
                     setExitCode("missing_json_key")
                 gcovs_skipped += 1
+                del intermediate_json
                 continue
 
             intermediate_json_files = processGcovs(
@@ -604,12 +609,15 @@ def gcovWorker(
                 pending_entries += distillSource(
                     f, base_report["sources"], args.test_name, getattr(args, 'xbranchcoverage', False)
                 )
+                del f
                 if pending_entries >= PARTIAL_REPORT_ENTRY_BUDGET:
                     base_report = _flushPartial(data_q, base_report)
                     pending_entries = 0
 
             gcovs_total += len(intermediate_json["files"])
             gcovs_skipped += len(intermediate_json["files"]) - len(intermediate_json_files)
+            del intermediate_json_files
+            del intermediate_json
 
         p.wait()
     finally:

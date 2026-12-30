@@ -526,3 +526,41 @@ def test_processGcdas_keeps_the_partial_that_never_reaches_the_budget(tmp_path, 
         data = source["suite"]
         assert data["lines"] == {1: 3}
         assert data["functions"]["foo"]["execution_count"] == 3
+
+
+def test_cli_keeps_valid_gcov_records_after_malformed_stdout(tmp_path: Path) -> None:
+    gcov = tmp_path / "gcov"
+    gcov.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"-v\" ]; then\n"
+        "    printf '%s\\n' 'gcov (GCC) 12.2.0'\n"
+        "    exit 0\n"
+        "fi\n"
+        "printf '%s\\n' \\\n"
+        "  '{\"current_working_directory\":\"/src\",\"files\":[{\"file\":\"example.cpp\",\"functions\":[],\"lines\":[{\"line_number\":10,\"count\":1,\"branches\":[],\"function_name\":null}]}]}' \\\n"
+        "  '{malformed' \\\n"
+        "  '{\"current_working_directory\":\"/src\",\"files\":[{\"file\":\"example.cpp\",\"functions\":[],\"lines\":[{\"line_number\":20,\"count\":3,\"branches\":[],\"function_name\":null}]}]}'\n",
+        encoding="utf-8",
+    )
+    os.chmod(gcov, 0o755)
+    coverage_files = [tmp_path / name for name in ("first.gcda", "broken.gcda", "last.gcda")]
+    for path in coverage_files:
+        path.write_text("")
+    output = tmp_path / "coverage.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "-B", str(Path(__file__).parents[2] / "fastcov.py"),
+            "-g", str(gcov), "-X", "-j", "1", "-f", *(str(path) for path in coverage_files),
+            "-o", str(output),
+        ],
+        cwd=tmp_path, capture_output=True, text=True, check=False, timeout=10,
+    )
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert result.returncode == 7
+    assert report["sources"]["/src/example.cpp"][""]["lines"] == {"10": 1, "20": 3}
+    assert any(
+        str(coverage_files[1]) in line and "(2/3)" in line
+        for line in result.stderr.splitlines()
+    )
