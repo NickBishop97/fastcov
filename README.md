@@ -88,9 +88,15 @@ $ fastcov.py --branch-coverage --exclude-br-lines-starting-with assert ASSERT # 
 
 It's possible to include *both* `--include-br-lines-starting-with` and `--exclude-br-lines-starting-with`. In this case, the branch will be removed if either the line does not start with one of `--include-br-lines-starting-with` or the line does start with one of `--exclude-br-lines-starting-with`. This could be used, for example, to include branches starting with `else` but not with `else if` by passing `--include-br-lines-starting-with else --exclude-br-lines-starting-with "else if"`.
 
+`LCOV_EXCL_START`/`LCOV_EXCL_STOP` exclude whole-line regions, including their lines and branches and functions starting inside, while retaining the `STOP` line; `LCOV_EXCL_BR_START`/`LCOV_EXCL_BR_STOP` leave lines and functions in place while excluding branches; and `LCOV_EXCL_EXCEPTION_BR_START`/`LCOV_EXCL_EXCEPTION_BR_STOP` leave lines and functions in place while excluding exception-only branches. All three range types use the half-open `[START, STOP)` interval. `LCOV_EXCL_EXCEPTION_BR_LINE` excludes exception-only branches on a line. Throw-only ranges and line directives require compiler throw metadata, or imported `e`/`eU` markers.
+
+Each captured `.gcda` requires its matching `.gcno`; any gcov-reported stamp mismatch is an error, so rebuild and rerun the tests when this occurs. A selected `.gcda` that gcov cannot open is also an error, including when `--process-gcno` is set. A usable `.gcno` input may still produce zero coverage, while other usable inputs contribute to a partial report as fastcov returns nonzero. For separate build and test trees, pass `--gcno-directory` so the notes can be found.
+
 ## Combine Operations
 
-Fastcov can combine arbitrary `.info` and `.json` reports into a single report by setting the combine flag `-C`. Furthermore, the same pipeline that is run during non-combine operations can optionally be applied to the combined report (filtering, exclusion scanning, select output format).
+Fastcov can combine `.info` and `.json` reports from the same source build, with compatible branch IDs, into a single report by setting the combine flag `-C`. Known source version IDs and embedded checksums are compared between inputs, not against on-disk source, and mismatches are rejected; modern `FNL`/`FNA` function coverage is supported, while legacy positional JSON remains accepted but cannot recover IDs it never recorded. Cross-object branches are separated when gcov names different functions and the objects are captured together. Already-emitted numeric LCOV or ordinary JSON shards still require the same branch layouts; capture all affected objects together and keep the compiler and options unchanged, since collapsed records cannot be recovered. Furthermore, the same pipeline that is run during non-combine operations can optionally be applied to the combined report (filtering, exclusion scanning, select output format).
+
+Combine records match decimal branch identities regardless of leading zeros, retain `e` exception and `f` fallthrough markers, omit `U` branches from summary counts, and reject mismatched exclusion flags when matching edges. Edge types and opaque labels remain unchanged; arbitrary IDs are not promised to be stable. `-C` rejects imported negative hit counts; existing direct legacy summary and Sonar use positive hits. Direct compiler-captured LCOV remains numeric for older readers; exception types are available in new capture JSON and imported `.info` carrying `e` flags, and source rescan can remove exception branches only when the report carries exception metadata.
 
 Combine operations are not subject to the gcov and python minimum version requirements.
 
@@ -120,7 +126,7 @@ This script will convert a provided fastcov JSON file to the Sonar [generic test
 
 - [fastcov_lcov_to_cobertura](utils/fastcov_lcov_to_cobertura.py)
 
-This script converts a fastcov lcov tracefile into Cobertura XML that GitLab can read. fastcov writes absolute paths and one record block per test name, which the usual `lcov_cobertura` converter mishandles, so this one merges those blocks and rewrites the paths relative to the repository root.
+This script converts a fastcov lcov tracefile into Cobertura XML that GitLab can read. fastcov writes absolute paths and one record block per test name, which the usual `lcov_cobertura` converter mishandles, so this one merges those blocks and rewrites the paths relative to the repository root. For merged sources, direct Cobertura conversion checks known `VER` IDs and per-line `DA` checksums, including paths mapped to the same repository-relative file; absent metadata leaves compatibility unresolved.
 
 For a line-only GitLab report, optionally omit branch collection flags and pass the resulting `.info` file directly to the converter:
 
