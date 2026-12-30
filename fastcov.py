@@ -34,7 +34,7 @@ import subprocess
 import multiprocessing
 from pathlib import Path
 from collections.abc import Iterable
-from typing import Dict, List, Set, Tuple, TypedDict, Optional, cast, Any, Final
+from typing import Dict, List, Set, Tuple, TypedDict, Optional, cast, Any, Final, TextIO
 
 # ==================== Type Definitions ====================
 
@@ -116,6 +116,7 @@ GCOVS_SKIPPED: int = 0
 # parent can merge it while gcov is still running. A few hundred thousand dict
 # entries is on the order of 64MB, which is the copy we no longer want to keep.
 PARTIAL_REPORT_ENTRY_BUDGET: Final = 300_000
+LCOV_RECORD_BATCH_SIZE: Final = 1_024
 
 # Gcov Coverage File Extensions
 GCOV_GCNO_EXT: str = ".gcno"  # gcno = "[gc]ov [no]te"
@@ -729,20 +730,25 @@ def processGcovs(
     return files
 
 
-def dumpBranchCoverageToLcovInfo(f, branches: Dict[int, List[int]]) -> None:
+def dumpBranchCoverageToLcovInfo(f: TextIO, branches: Dict[int, List[int]]) -> None:
     branch_miss = 0
     branch_found = 0
-    brda: List[Tuple[int, int, int, int]] = []
-    for line_num, branch_counts in branches.items():
-        for i, count in enumerate(branch_counts):
+    records: List[str] = []
+    for line_num in sorted(branches):
+        for i, count in enumerate(branches[line_num]):
             # Branch (<line number>, <block number>, <branch number>, <taken>)
-            brda.append((line_num, int(i/2), i, count))
-            branch_miss += int(count == 0)
+            records.append(f"BRDA:{line_num},{int(i/2)},{i},{count}\n")
+            if len(records) == LCOV_RECORD_BATCH_SIZE:
+                f.write("".join(records))
+                records.clear()
+            branch_miss += count == 0
             branch_found += 1
-    for v in sorted(brda):
-        f.write(f"BRDA:{v[0]},{v[1]},{v[2]},{v[3]}\n")
-    f.write(f"BRF:{branch_found}\n")                # Branches Found
-    f.write(f"BRH:{branch_found - branch_miss}\n")  # Branches Hit
+    if len(records) + 2 > LCOV_RECORD_BATCH_SIZE:
+        f.write("".join(records))
+        records.clear()
+    records.append(f"BRF:{branch_found}\n")                # Branches Found
+    records.append(f"BRH:{branch_found - branch_miss}\n")  # Branches Hit
+    f.write("".join(records))
 
 
 def dumpToLcovInfo(fastcov_json: FastcovReport, output: str) -> None:
@@ -751,8 +757,11 @@ def dumpToLcovInfo(fastcov_json: FastcovReport, output: str) -> None:
         for sf in sorted(sources.keys()):
             for tn in sorted(sources[sf].keys()):
                 data = sources[sf][tn]
-                out_f.write(f"TN:{tn}\n")  # Test Name
-                out_f.write(f"SF:{sf}\n")  # Source File
+                records: List[str] = [f"TN:{tn}\n", f"SF:{sf}\n"]
+
+                def flush_records() -> None:
+                    out_f.write("".join(records))
+                    records.clear()
 
                 fn_miss = 0
                 fn_list_local: List[Tuple[int, str]] = []
@@ -760,28 +769,37 @@ def dumpToLcovInfo(fastcov_json: FastcovReport, output: str) -> None:
                 for function, fdata in data["functions"].items():
                     fn_list_local.append((fdata["start_line"], function))
                     fnda.append((fdata["execution_count"], function))
-                    fn_miss += int(fdata["execution_count"] == 0)
-                # NOTE: lcov sorts FN, but not FNDA.
-                for v in sorted(fn_list_local):
-                    out_f.write(f"FN:{v[0]},{v[1]}\n")
-                for v in sorted(fnda):
-                    out_f.write(f"FNDA:{v[0]},{v[1]}\n")
-                out_f.write(f"FNF:{len(data['functions'])}\n")
-                out_f.write(f"FNH:{len(data['functions']) - fn_miss}\n")
-
+                    fn_miss += fdata["execution_count"] == 0
+                for start_line, function in sorted(fn_list_local):
+                    records.append(f"FN:{start_line},{function}\n")
+                    if len(records) == LCOV_RECORD_BATCH_SIZE:
+                        flush_records()
+                for count, function in sorted(fnda):
+                    records.append(f"FNDA:{count},{function}\n")
+                    if len(records) == LCOV_RECORD_BATCH_SIZE:
+                        flush_records()
+                if len(records) + 2 >= LCOV_RECORD_BATCH_SIZE:
+                    flush_records()
+                records.append(f"FNF:{len(data['functions'])}\n")
+                records.append(f"FNH:{len(data['functions']) - fn_miss}\n")
+                line_counts = data["lines"]
                 if data["branches"]:
+                    flush_records()
                     dumpBranchCoverageToLcovInfo(out_f, data["branches"])
 
                 line_miss = 0
-                da: List[Tuple[int, int]] = []
-                for line_num, count in data["lines"].items():
-                    da.append((line_num, count))
-                    line_miss += int(count == 0)
-                for line_tuple in sorted(da):
-                    out_f.write(f"DA:{line_tuple[0]},{line_tuple[1]}\n")
-                out_f.write(f"LF:{len(data['lines'])}\n")
-                out_f.write(f"LH:{len(data['lines']) - line_miss}\n")
-                out_f.write("end_of_record\n")
+                for line_num in sorted(line_counts):
+                    count = line_counts[line_num]
+                    records.append(f"DA:{line_num},{count}\n")
+                    if len(records) == LCOV_RECORD_BATCH_SIZE:
+                        flush_records()
+                    line_miss += count == 0
+                if len(records) + 3 > LCOV_RECORD_BATCH_SIZE:
+                    flush_records()
+                records.append(f"LF:{len(line_counts)}\n")
+                records.append(f"LH:{len(line_counts) - line_miss}\n")
+                records.append("end_of_record\n")
+                flush_records()
 
 
 def getSourceLines(source: str, fallback_encodings: Optional[List[str]] = None) -> List[str]:

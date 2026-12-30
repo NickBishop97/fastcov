@@ -7,6 +7,9 @@
 
 import os
 import sys
+from contextlib import nullcontext
+from io import StringIO
+from pathlib import Path
 
 import pytest
 import fastcov
@@ -103,6 +106,136 @@ def test_combineReports_sums_shared_coverage_and_keeps_disjoint_files():
     assert shared["functions"]["bar"] == {"start_line": 20, "execution_count": 1}
     assert base["sources"]["/only_base.cpp"][""]["lines"] == {1: 1}
     assert base["sources"]["/only_overlay.cpp"]["test_b"]["lines"] == {2: 0}
+
+def test_dumpToLcovInfo_preserves_empty_branch_totals_and_record_order(tmp_path: Path) -> None:
+    report: fastcov.FastcovReport = {"sources": {
+        "/src/a.cpp": {
+            "z-test": {"functions": {}, "branches": {}, "lines": {}},
+            "a-test": {
+                "functions": {
+                    "zeta": {"start_line": 10, "execution_count": 1},
+                    "alpha": {"start_line": 10, "execution_count": 1},
+                },
+                "branches": {12: []},
+                "lines": {10: 1},
+            },
+        },
+    }}
+    output = tmp_path / "coverage.info"
+
+    fastcov.dumpToLcovInfo(report, str(output))
+
+    assert output.read_text(encoding="utf-8") == (
+        "TN:a-test\n"
+        "SF:/src/a.cpp\n"
+        "FN:10,alpha\n"
+        "FN:10,zeta\n"
+        "FNDA:1,alpha\n"
+        "FNDA:1,zeta\n"
+        "FNF:2\n"
+        "FNH:2\n"
+        "BRF:0\n"
+        "BRH:0\n"
+        "DA:10,1\n"
+        "LF:1\n"
+        "LH:1\n"
+        "end_of_record\n"
+        "TN:z-test\n"
+        "SF:/src/a.cpp\n"
+        "FNF:0\n"
+        "FNH:0\n"
+        "LF:0\n"
+        "LH:0\n"
+        "end_of_record\n"
+    )
+
+
+def test_dumpToLcovInfo_preserves_large_record_order_and_tails(tmp_path: Path) -> None:
+    count = 2_101
+    functions = {}
+    branches = {}
+    lines = {}
+    for index in reversed(range(count)):
+        line = index + 1
+        name = f"function_{index:04d}_with_a_long_name"
+        functions[name] = {"start_line": line, "execution_count": index % 5}
+        branches[line] = [index % 5, 0, (index + 1) % 5, 0]
+        lines[line] = index % 3
+
+    report: fastcov.FastcovReport = {"sources": {
+        "/src/large.cpp": {"large-test": {
+            "functions": functions,
+            "branches": branches,
+            "lines": lines,
+        }},
+    }}
+    output = tmp_path / "large-coverage.info"
+
+    fastcov.dumpToLcovInfo(report, str(output))
+
+    expected = ["TN:large-test\n", "SF:/src/large.cpp\n"]
+    expected.extend(
+        f"FN:{index + 1},function_{index:04d}_with_a_long_name\n"
+        for index in range(count)
+    )
+    expected.extend(
+        f"FNDA:{index % 5},function_{index:04d}_with_a_long_name\n"
+        for hit_count in range(5)
+        for index in range(count)
+        if index % 5 == hit_count
+    )
+    expected.extend([f"FNF:{count}\n", f"FNH:{count - 421}\n"])
+    expected.extend(
+        f"BRDA:{index + 1},{branch // 2},{branch},{count}\n"
+        for index in range(count)
+        for branch, count in enumerate([index % 5, 0, (index + 1) % 5, 0])
+    )
+    expected.extend(["BRF:8404\n", "BRH:3361\n"])
+    expected.extend(f"DA:{index + 1},{index % 3}\n" for index in range(count))
+    expected.extend([f"LF:{count}\n", "LH:1400\n", "end_of_record\n"])
+
+    assert output.read_text(encoding="utf-8") == "".join(expected)
+
+
+@pytest.mark.parametrize("function_count, line_count, branch_count", [
+    (510, 30000, 0),
+    (0, 1019, 0),
+    (0, 0, 1023),
+])
+def test_dumpToLcovInfo_bounds_stream_writes(
+    function_count: int,
+    line_count: int,
+    branch_count: int,
+    monkeypatch,
+) -> None:
+    class BoundedStringIO(StringIO):
+        def write(self, text: str) -> int:
+            assert text.count("\n") <= fastcov.LCOV_RECORD_BATCH_SIZE
+            return super().write(text)
+
+    sink = BoundedStringIO()
+    monkeypatch.setattr(
+        fastcov,
+        "open",
+        lambda *args, **kwargs: nullcontext(sink),
+        raising=False,
+    )
+    report: fastcov.FastcovReport = {"sources": {"/src/bounded.cpp": {"bounded-test": {
+        "functions": {
+            f"fn_{index}": {"start_line": index + 1, "execution_count": 1}
+            for index in range(function_count)
+        },
+        "branches": {1: [1] * branch_count} if branch_count else {},
+        "lines": {
+            index + 1: 1
+            for index in range(line_count)
+        },
+    }}}}
+
+    fastcov.dumpToLcovInfo(report, "bounded.info")
+
+    assert "end_of_record\n" in sink.getvalue()
+
 
 def test_processGcdas_sums_coverage_flushed_in_partials(tmp_path, monkeypatch):
     monkeypatch.setattr(fastcov, "PARTIAL_REPORT_ENTRY_BUDGET", 1)
