@@ -109,6 +109,29 @@ def test_combineReports_sums_shared_coverage_and_keeps_disjoint_files():
     assert base["sources"]["/only_base.cpp"][""]["lines"] == {1: 1}
     assert base["sources"]["/only_overlay.cpp"]["test_b"]["lines"] == {2: 0}
 
+def test_parseInfo_preserves_branch_counts_order_and_final_duplicate_line_count(
+    tmp_path: Path,
+) -> None:
+    info = tmp_path / "coverage.info"
+    info.write_text(
+        "TN:parser-regression\n"
+        "SF:/src/example.cpp\n"
+        "DA:10,3\n"
+        "DA:10,7\n"
+        "BRDA:10\n"
+        "BRDA:10,0,0,4,9\n"
+        "BRDA:10,0,1,-\n"
+        "end_of_record\n",
+        encoding="utf-8",
+    )
+
+    report = fastcov.parseInfo(str(info))
+    coverage = report["sources"]["/src/example.cpp"]["parser-regression"]
+
+    assert coverage["branches"][10] == [10, 9, 0]
+    assert coverage["lines"] == {10: 7}
+
+
 def test_dumpToLcovInfo_preserves_empty_branch_totals_and_record_order(tmp_path: Path) -> None:
     report: fastcov.FastcovReport = {"sources": {
         "/src/a.cpp": {

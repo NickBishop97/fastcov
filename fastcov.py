@@ -1291,7 +1291,23 @@ def parseInfo(path: str) -> FastcovReport:
 
         for line in f:
             line = line.strip()
-            if line.startswith("TN:"):
+            if line.startswith("DA:"):
+                line_num_str, count_str = line[3:].split(",", maxsplit=1)
+                line_num: int = int(line_num_str)
+                count_val: int = tryParseNumber(count_str)  # Explicit type annotation
+                current_data["lines"][line_num] = count_val
+            elif line.startswith("BRDA:"):
+                first_comma = line.find(",", 5)
+                if first_comma == -1:
+                    line_num = int(line[5:])
+                    count_val = tryParseNumber(line[5:])
+                else:
+                    line_num = int(line[5:first_comma])
+                    count_val = tryParseNumber(line[line.rfind(",") + 1:])  # This returns int
+                if line_num not in current_data["branches"]:
+                    current_data["branches"][line_num] = []
+                current_data["branches"][line_num].append(count_val)  # Should be int now
+            elif line.startswith("TN:"):
                 current_test_name = line[3:]
             elif line.startswith("SF:"):
                 current_sf = line[3:]
@@ -1316,18 +1332,6 @@ def parseInfo(path: str) -> FastcovReport:
                 count: int = tryParseNumber(count_str)  # Explicit type annotation
                 if function_name in current_data["functions"]:
                     current_data["functions"][function_name]["execution_count"] = count
-            elif line.startswith("DA:"):
-                line_num_str, count_str = line[3:].split(",", maxsplit=1)
-                line_num: int = int(line_num_str)
-                count_val: int = tryParseNumber(count_str)  # Explicit type annotation
-                current_data["lines"][line_num] = count_val
-            elif line.startswith("BRDA:"):
-                tokens = line[5:].split(",")
-                line_num = int(tokens[0])
-                count_val = tryParseNumber(tokens[-1])  # This returns int
-                if line_num not in current_data["branches"]:
-                    current_data["branches"][line_num] = []
-                current_data["branches"][line_num].append(count_val)  # Should be int now
 
     return fastcov_json
 
