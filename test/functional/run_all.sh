@@ -12,6 +12,11 @@ TEST_DIR=${PWD}
 # Build CMake Project
 export CC=${CC:-gcc}
 export CXX=${CXX:-g++}
+if LC_ALL=C gcov --version | grep -q 'JSON format version: 2'; then
+    BRANCH_EXPECTED_SUFFIX=.v2
+else
+    BRANCH_EXPECTED_SUFFIX=
+fi
 cd cmake_project
 rm -rf build/
 mkdir build && cd build
@@ -103,7 +108,7 @@ cmp combine1.actual.info ${TEST_DIR}/expected_results/combine1.expected.info
 
 # Combine operation - hyphens
 coverage run -a ${TEST_DIR}/fastcov.py -C ${TEST_DIR}/expected_results/test2hyphen.expected.info ${TEST_DIR}/expected_results/test1.tn.expected.info --lcov -o combine1.actual.info
-cmp combine1.actual.info ${TEST_DIR}/expected_results/combine1.expected.info
+cmp combine1.actual.info "${TEST_DIR}/expected_results/combine1.hyphen.expected.info"
 
 # Combine operation - NaN
 coverage run -a ${TEST_DIR}/fastcov.py -C ${TEST_DIR}/expected_results/test2NaN.expected.info ${TEST_DIR}/expected_results/test1.tn.expected.info --lcov -o combine1.actual.info
@@ -162,15 +167,15 @@ ctest -R ctest_3
 
 # Test (lcov info - with inclusive branch filtering)
 coverage run -a ${TEST_DIR}/fastcov.py --exceptional-branch-coverage --exclude /usr/include cmake_project/test/ --include-br-lines-starting-with if else --lcov -o include_branches_sw.actual.info
-cmp include_branches_sw.actual.info ${TEST_DIR}/expected_results/include_branches_sw.expected.info
+cmp include_branches_sw.actual.info "${TEST_DIR}/expected_results/include_branches_sw${BRANCH_EXPECTED_SUFFIX}.expected.info"
 
 # Test (lcov info - with exclusive branch filtering)
 coverage run -a ${TEST_DIR}/fastcov.py --exceptional-branch-coverage --exclude /usr/include cmake_project/test/ --exclude-br-lines-starting-with for if else --lcov -o exclude_branches_sw.actual.info
-cmp exclude_branches_sw.actual.info ${TEST_DIR}/expected_results/exclude_branches_sw.expected.info
+cmp exclude_branches_sw.actual.info "${TEST_DIR}/expected_results/exclude_branches_sw${BRANCH_EXPECTED_SUFFIX}.expected.info"
 
 # Test (lcov info - with smart branch filtering)
 coverage run -a ${TEST_DIR}/fastcov.py --branch-coverage --exclude /usr/include cmake_project/test/ --lcov -o filter_branches.actual.info
-cmp filter_branches.actual.info ${TEST_DIR}/expected_results/filter_branches.expected.info
+cmp filter_branches.actual.info "${TEST_DIR}/expected_results/filter_branches${BRANCH_EXPECTED_SUFFIX}.expected.info"
 
 # Run ctest_all
 ${TEST_DIR}/fastcov.py --zerocounters # Clear previous test coverage

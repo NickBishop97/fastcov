@@ -470,7 +470,10 @@ def test_scan_exclusion_markers_applies_to_every_test_name(tmp_path: Path) -> No
         "// LCOV_EXCL_START\n"
         "int excluded() { return 2; }\n"
         "// LCOV_EXCL_STOP\n"
-        "int after() { return 3; }\n",
+        "// LCOV_EXCL_BR_START\n"
+        "int branch_only() { return 3; }\n"
+        "// LCOV_EXCL_BR_STOP\n"
+        "int after() { return 4; }\n",
         encoding="utf-8",
     )
     input_report = tmp_path / "input.json"
@@ -482,20 +485,24 @@ def test_scan_exclusion_markers_applies_to_every_test_name(tmp_path: Path) -> No
                         "before": {"start_line": 1, "execution_count": 1},
                         "excluded": {"start_line": 3, "execution_count": 1},
                         "stop": {"start_line": 4, "execution_count": 1},
-                        "after": {"start_line": 5, "execution_count": 1},
+                        "branch_only": {"start_line": 6, "execution_count": 1},
+                        "stop_branch": {"start_line": 7, "execution_count": 1},
+                        "after": {"start_line": 8, "execution_count": 1},
                     },
-                    "branches": {2: [1, 0], 3: [2, 0], 4: [3, 0], 5: [4, 0]},
-                    "lines": {1: 1, 2: 1, 3: 1, 4: 1, 5: 1},
+                    "branches": {2: [1, 0], 3: [2, 0], 4: [3, 0], 5: [4, 0], 6: [5, 0], 7: [6, 0], 8: [7, 0]},
+                    "lines": {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1},
                 },
                 "second test": {
                     "functions": {
                         "before": {"start_line": 1, "execution_count": 2},
                         "excluded": {"start_line": 3, "execution_count": 2},
                         "stop": {"start_line": 4, "execution_count": 2},
-                        "after": {"start_line": 5, "execution_count": 2},
+                        "branch_only": {"start_line": 6, "execution_count": 2},
+                        "stop_branch": {"start_line": 7, "execution_count": 2},
+                        "after": {"start_line": 8, "execution_count": 2},
                     },
-                    "branches": {2: [4, 0], 3: [5, 0], 4: [6, 0], 5: [7, 0]},
-                    "lines": {1: 2, 2: 2, 3: 2, 4: 2, 5: 2},
+                    "branches": {2: [4, 0], 3: [5, 0], 4: [6, 0], 5: [7, 0], 6: [8, 0], 7: [9, 0], 8: [10, 0]},
+                    "lines": {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2},
                 },
             },
         },
@@ -522,17 +529,59 @@ def test_scan_exclusion_markers_applies_to_every_test_name(tmp_path: Path) -> No
     result = json.loads(output_report.read_text(encoding="utf-8"))
     expected = {
         "first test": {
-            "functions": {"before": {"start_line": 1, "execution_count": 1}, "stop": {"start_line": 4, "execution_count": 1}, "after": {"start_line": 5, "execution_count": 1}},
-            "branches": {"5": [4, 0]},
-            "lines": {"1": 1, "5": 1},
+            "functions": {"before": {"start_line": 1, "execution_count": 1}, "stop": {"start_line": 4, "execution_count": 1}, "branch_only": {"start_line": 6, "execution_count": 1}, "stop_branch": {"start_line": 7, "execution_count": 1}, "after": {"start_line": 8, "execution_count": 1}},
+                "branches": {"4": [3, 0], "7": [6, 0], "8": [7, 0]},
+                "lines": {"1": 1, "4": 1, "5": 1, "6": 1, "7": 1, "8": 1},
         },
         "second test": {
-            "functions": {"before": {"start_line": 1, "execution_count": 2}, "stop": {"start_line": 4, "execution_count": 2}, "after": {"start_line": 5, "execution_count": 2}},
-            "branches": {"5": [7, 0]},
-            "lines": {"1": 2, "5": 2},
+            "functions": {"before": {"start_line": 1, "execution_count": 2}, "stop": {"start_line": 4, "execution_count": 2}, "branch_only": {"start_line": 6, "execution_count": 2}, "stop_branch": {"start_line": 7, "execution_count": 2}, "after": {"start_line": 8, "execution_count": 2}},
+                "branches": {"4": [6, 0], "7": [9, 0], "8": [10, 0]},
+                "lines": {"1": 2, "4": 2, "5": 2, "6": 2, "7": 2, "8": 2},
         },
     }
     assert result["sources"][str(source)] == expected
+
+
+def test_exclProcessSource_filters_exception_branches_and_da_less_ranges(tmp_path: Path) -> None:
+    source = tmp_path / "exceptions.cpp"
+    source.write_text(
+        "// LCOV_EXCL_EXCEPTION_BR_START\n"
+        "int compact();\n"
+        "// LCOV_EXCL_EXCEPTION_BR_STOP\n"
+        "// LCOV_EXCL_START\n"
+        "int branch_only();\n"
+        "// LCOV_EXCL_STOP\n"
+        "int flagged(); // LCOV_EXCL_EXCEPTION_BR_LINE\n",
+        encoding="utf-8",
+    )
+    coverage: fastcov.TestCoverage = {
+        "functions": {
+            "compact": {"start_line": 2, "execution_count": 1},
+            "branch_only": {"start_line": 5, "execution_count": 1},
+            "flagged": {"start_line": 7, "execution_count": 1},
+        },
+        "branches": {2: [10, 20], 3: [30], 5: [40], 7: [50, 60]},
+        "lines": {2: 1, 3: 1, 7: 1},
+        "branch_meta": {
+            3: [("e0", "0", True)],
+            7: [("eU1", "0", True), ("0", "1", True)],
+        },
+        "branch_exceptions": {2: [("0", "0")]},
+    }
+    sources: dict[str, dict[str, fastcov.TestCoverage]] = {
+        str(source): {"test": coverage}
+    }
+
+    assert fastcov.exclProcessSource(
+        sources, str(source), [], [], [], [], "", 0
+    )
+
+    assert coverage["lines"] == {2: 1, 3: 1, 7: 1}
+    assert coverage["branches"] == {2: [20], 3: [30], 7: [60]}
+    assert coverage["branch_meta"][2] == [("0", "1", True)]
+    assert coverage["branch_meta"][7] == [("0", "1", True)]
+    assert coverage["branch_exceptions"] == {}
+
 
 
 def test_exclProcessSource_respects_custom_marker_types(tmp_path: Path) -> None:

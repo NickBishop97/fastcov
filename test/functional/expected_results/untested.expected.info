@@ -43,8 +43,8 @@ FN:5,_Z11untestedFooi
 FNDA:0,_Z11untestedFooi
 FNF:1
 FNH:0
-BRDA:10,0,0,0
-BRDA:10,0,1,0
+BRDA:10,0,0,-
+BRDA:10,0,1,-
 BRF:2
 BRH:0
 DA:5,0

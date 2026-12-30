@@ -40,19 +40,22 @@ from typing import Dict, List, Set, Tuple, TypedDict, Optional, cast, Any, Final
 
 # ==================== Type Definitions ====================
 
-class GcovBranch(TypedDict):
+class GcovBranch(TypedDict, total=False):
     """Branch data from gcov JSON output."""
     count: int
     fallthrough: bool
     throw: bool
+    source_block_id: int
+    destination_block_id: int
 
 
-class GcovLine(TypedDict):
+class GcovLine(TypedDict, total=False):
     """Line data from gcov JSON output."""
     line_number: int
     count: int
     branches: List[GcovBranch]
     function_name: Optional[str]
+    unexecuted_block: bool
 
 
 class GcovFunction(TypedDict):
@@ -77,17 +80,34 @@ class GcovJsonOutput(TypedDict):
     gcov_version: str
 
 
-class FunctionData(TypedDict):
+class FunctionData(TypedDict, total=False):
     """Function coverage data in fastcov internal format."""
     start_line: int
     execution_count: int
+    end_line: int
 
 
-class TestCoverage(TypedDict):
-    """Test coverage data for a single source file and test name."""
+# One recorded BRDA identity: exact block token, branch token, and whether the
+# edge was evaluated. False is LCOV "-"; True is a numeric count, including 0.
+BranchIdentity = Tuple[str, str, bool]
+
+
+class _TestCoverage(TypedDict):
     functions: Dict[str, FunctionData]
     branches: Dict[int, List[int]]
     lines: Dict[int, int]
+
+
+class TestCoverage(_TestCoverage, total=False):
+    """Test coverage data for a single source file and test name."""
+    source_version: str
+    line_checksums: Dict[int, str]
+    modern_functions: bool
+    branch_meta: Dict[int, List[BranchIdentity]]
+    branch_exceptions: Dict[int, List[Tuple[str, str]]]
+    # Capture-only. A name owns the line's native block numbers; None means those
+    # numbers were rewritten as private owner tags after a second function arrived.
+    capture_branch_owners: Dict[int, Optional[str]]
 
 
 class FastcovReport(TypedDict):
@@ -152,6 +172,16 @@ class FastcovFormatter(logging.Formatter):
 
 class DiffParseError(Exception):
     """Custom exception for errors while parsing diff files."""
+    pass
+
+
+class CoverageConflictError(Exception):
+    """Two tracefiles disagree about one source file's version or line checksum."""
+    pass
+
+
+class NegativeCoverageCountError(CoverageConflictError):
+    """An imported coverage record contains a negative execution count."""
     pass
 
 
@@ -291,11 +321,11 @@ class DiffParser:
                 for line in list(report_data["lines"].keys()):
                     if line not in diff_lines:
                         excluded_lines_count += 1
-                        report_data["lines"].pop(line)
+                        dropLine(report_data, line)
 
                 for branch_line in list(report_data["branches"].keys()):
                     if branch_line not in diff_lines:
-                        report_data["branches"].pop(branch_line)
+                        dropBranches(report_data, branch_line)
 
                 if len(report_data["lines"]) == 0:
                     fastcov_json["sources"][source].pop(test_name)
@@ -360,16 +390,20 @@ def getGcovVersion(gcov: str) -> Tuple[int, ...]:
     return parseVersionFromLine(output.split("\n")[0])
 
 
-def tryParseNumber(s: str) -> int:
-    """Try to parse a string as integer, return 0 on failure (with warning)."""
+def tryParseNumber(s: str, location: str = "") -> int:
+    """Try to parse an imported count, returning 0 for unsupported values."""
     try:
-        return int(s)
+        count = int(s)
     except ValueError:
         # Log a warning if not hyphen
         if s != "-":
             logging.warning(f"Unsupported numerical value '{s}', using 0")
         # Default to 0 if we can't parse the number (e.g. "-", "NaN", etc.)
         return 0
+    if count < 0:
+        suffix = f" at {location}" if location else ""
+        raise NegativeCoverageCountError(f"Negative coverage count '{s}'{suffix}")
+    return count
 
 
 def removeFiles(files: List[str]) -> None:
@@ -790,6 +824,7 @@ def processGcdas(
         if p.exitcode is not None and p.exitcode != 0:
             setExitCodeRaw(p.exitcode)
 
+    finalizeCaptureBranches(base_fastcov)
     return base_fastcov
 
 
@@ -870,18 +905,78 @@ def processGcovs(
     return files
 
 
-def dumpBranchCoverageToLcovInfo(f: TextIO, branches: Dict[int, List[int]]) -> None:
+_LCOV_FLAGGED_BLOCK: Final = re.compile(r"([ef]?)(U?)([0-9]+)")
+
+
+def _flaggedBlock(token: str) -> Optional[Tuple[str, str, str]]:
+    """Split a known LCOV 2.6 block token into type, unreachable flag, and digits."""
+    match = _LCOV_FLAGGED_BLOCK.fullmatch(token)
+    if match is None:
+        return None
+    return match.group(1), match.group(2), match.group(3)
+
+
+def _maybePadded(token: str) -> bool:
+    if len(token) > 2:
+        return True
+    return len(token) == 2 and token[0] == "0"
+
+
+def _canonicalBranchToken(token: str) -> str:
+    """Drop leading zeros from an ASCII decimal ID. Opaque labels stay intact."""
+    if len(token) > 1 and token.startswith("0") and token.isascii() and token.isdecimal():
+        return token.lstrip("0") or "0"
+    return token
+
+
+def _canonicalBlockToken(token: str) -> str:
+    """Canonicalize digits after a valid e/f/U prefix, leaving other text opaque."""
+    if not token or token[0] not in "efU0":
+        return token
+    if token[0] == "0":
+        return _canonicalBranchToken(token)
+    flagged = _flaggedBlock(token)
+    if flagged is None:
+        return token
+    origin, unreachable, digits = flagged
+    compact = _canonicalBranchToken(digits)
+    if compact is digits:
+        return token
+    return f"{origin}{unreachable}{compact}"
+
+
+def dumpBranchCoverageToLcovInfo(
+    f: TextIO,
+    branches: Dict[int, List[int]],
+    branch_meta: Optional[Dict[int, List[BranchIdentity]]] = None,
+) -> None:
     branch_miss = 0
     branch_found = 0
     records: List[str] = []
     for line_num in sorted(branches):
-        for i, count in enumerate(branches[line_num]):
-            # Branch (<line number>, <block number>, <branch number>, <taken>)
-            records.append(f"BRDA:{line_num},{int(i/2)},{i},{count}\n")
+        counts = branches[line_num]
+        meta = None if branch_meta is None else branch_meta.get(line_num)
+        if meta is None:
+            for index, count in enumerate(counts):
+                records.append(f"BRDA:{line_num},{index // 2},{index},{count}\n")
+                if len(records) == LCOV_RECORD_BATCH_SIZE:
+                    f.write("".join(records))
+                    records.clear()
+                branch_miss += count == 0
+                branch_found += 1
+            continue
+        for index, count in enumerate(counts):
+            block, branch, evaluated = meta[index]
+            taken = count if evaluated else "-"
+            records.append(f"BRDA:{line_num},{block},{branch},{taken}\n")
             if len(records) == LCOV_RECORD_BATCH_SIZE:
                 f.write("".join(records))
                 records.clear()
-            branch_miss += count == 0
+            if "U" in block:
+                flagged = _flaggedBlock(block)
+                if flagged is not None and flagged[1] == "U":
+                    continue
+            branch_miss += not evaluated or count == 0
             branch_found += 1
     if len(records) + 2 > LCOV_RECORD_BATCH_SIZE:
         f.write("".join(records))
@@ -892,45 +987,78 @@ def dumpBranchCoverageToLcovInfo(f: TextIO, branches: Dict[int, List[int]]) -> N
 
 
 def dumpToLcovInfo(fastcov_json: FastcovReport, output: str) -> None:
+    finalizeCaptureBranches(fastcov_json)
     with open(output, "w") as out_f:
         sources = fastcov_json["sources"]
         for sf in sorted(sources.keys()):
             for tn in sorted(sources[sf].keys()):
                 data = sources[sf][tn]
                 records: List[str] = [f"TN:{tn}\n", f"SF:{sf}\n"]
+                source_version = data.get("source_version")
+                if source_version is not None:
+                    records.append(f"VER:{source_version}\n")
 
                 def flush_records() -> None:
                     out_f.write("".join(records))
                     records.clear()
 
                 fn_miss = 0
-                fn_list_local: List[Tuple[int, str]] = []
-                fnda: List[Tuple[int, str]] = []
-                for function, fdata in data["functions"].items():
-                    fn_list_local.append((fdata["start_line"], function))
-                    fnda.append((fdata["execution_count"], function))
-                    fn_miss += fdata["execution_count"] == 0
-                for start_line, function in sorted(fn_list_local):
-                    records.append(f"FN:{start_line},{function}\n")
-                    if len(records) == LCOV_RECORD_BATCH_SIZE:
-                        flush_records()
-                for count, function in sorted(fnda):
-                    records.append(f"FNDA:{count},{function}\n")
-                    if len(records) == LCOV_RECORD_BATCH_SIZE:
-                        flush_records()
+                if data.get("modern_functions"):
+                    grouped: Dict[int, List[Tuple[str, int]]] = {}
+                    for function, fdata in data["functions"].items():
+                        grouped.setdefault(fdata["start_line"], []).append(
+                            (function, fdata["execution_count"])
+                        )
+                    found = len(grouped)
+                    hit_groups = sum(any(count > 0 for _, count in aliases) for aliases in grouped.values())
+                    for index, start_line in enumerate(sorted(grouped)):
+                        aliases = grouped[start_line]
+                        ends = [
+                            data["functions"][alias]["end_line"]
+                            for alias, _ in aliases
+                            if "end_line" in data["functions"][alias]
+                        ]
+                        end_field = f",{max(ends)}" if ends else ""
+                        records.append(f"FNL:{index},{start_line}{end_field}\n")
+                        if len(records) == LCOV_RECORD_BATCH_SIZE:
+                            flush_records()
+                        for alias, count in aliases:
+                            records.append(f"FNA:{index},{count},{alias}\n")
+                            if len(records) == LCOV_RECORD_BATCH_SIZE:
+                                flush_records()
+                else:
+                    fn_list_local: List[Tuple[int, str]] = []
+                    fnda: List[Tuple[int, str]] = []
+                    for function, fdata in data["functions"].items():
+                        fn_list_local.append((fdata["start_line"], function))
+                        fnda.append((fdata["execution_count"], function))
+                        fn_miss += fdata["execution_count"] == 0
+                    for start_line, function in sorted(fn_list_local):
+                        records.append(f"FN:{start_line},{function}\n")
+                        if len(records) == LCOV_RECORD_BATCH_SIZE:
+                            flush_records()
+                    for count, function in sorted(fnda):
+                        records.append(f"FNDA:{count},{function}\n")
+                        if len(records) == LCOV_RECORD_BATCH_SIZE:
+                            flush_records()
+                    found = len(data["functions"])
+                    hit_groups = found - fn_miss
                 if len(records) + 2 >= LCOV_RECORD_BATCH_SIZE:
                     flush_records()
-                records.append(f"FNF:{len(data['functions'])}\n")
-                records.append(f"FNH:{len(data['functions']) - fn_miss}\n")
+                records.append(f"FNF:{found}\n")
+                records.append(f"FNH:{hit_groups}\n")
                 line_counts = data["lines"]
                 if data["branches"]:
                     flush_records()
-                    dumpBranchCoverageToLcovInfo(out_f, data["branches"])
+                    dumpBranchCoverageToLcovInfo(out_f, data["branches"], data.get("branch_meta"))
 
                 line_miss = 0
+                line_checksums = data.get("line_checksums", {})
                 for line_num in sorted(line_counts):
                     count = line_counts[line_num]
-                    records.append(f"DA:{line_num},{count}\n")
+                    checksum = line_checksums.get(line_num)
+                    checksum_field = f",{checksum}" if checksum is not None else ""
+                    records.append(f"DA:{line_num},{count}{checksum_field}\n")
                     if len(records) == LCOV_RECORD_BATCH_SIZE:
                         flush_records()
                     line_miss += count == 0
@@ -988,23 +1116,40 @@ def exclProcessSource(
 
     line_marks: Set[int] = set()
     branch_marks: Set[int] = set()
+    exception_branch_marks: Set[int] = set()
     line_boundaries: List[int] = []
-    function_boundaries: List[int] = []
-    open_start = 0
+    branch_boundaries: List[int] = []
+    exception_boundaries: List[int] = []
+    line_open_start = 0
+    branch_open_start = 0
+    exception_open_start = 0
     source_lines = getSourceLines(source_to_open, fallback_encodings)
 
     for i, line in enumerate(source_lines, 1):
         if any(marker in line for marker in exclude_line_marker):
             line_marks.add(i)
-        elif "LCOV_EXCL_START" in line:
-            open_start = i
-        elif "LCOV_EXCL_STOP" in line:
-            if open_start:
-                line_boundaries.extend((open_start, i + 1))
-                function_boundaries.extend((open_start, i))
-                open_start = 0
-        elif "LCOV_EXCL_BR_LINE" in line:
+        if "LCOV_EXCL_START" in line:
+            line_open_start = i
+        if "LCOV_EXCL_STOP" in line:
+            if line_open_start:
+                line_boundaries.extend((line_open_start, i))
+                line_open_start = 0
+        if "LCOV_EXCL_BR_START" in line:
+            branch_open_start = i
+        if "LCOV_EXCL_BR_STOP" in line:
+            if branch_open_start:
+                branch_boundaries.extend((branch_open_start, i))
+                branch_open_start = 0
+        if "LCOV_EXCL_EXCEPTION_BR_START" in line:
+            exception_open_start = i
+        if "LCOV_EXCL_EXCEPTION_BR_STOP" in line:
+            if exception_open_start:
+                exception_boundaries.extend((exception_open_start, i))
+                exception_open_start = 0
+        if "LCOV_EXCL_BR_LINE" in line:
             branch_marks.add(i)
+        if "LCOV_EXCL_EXCEPTION_BR_LINE" in line:
+            exception_branch_marks.add(i)
 
     def excluded(line_number: int, boundaries: List[int]) -> bool:
         return bisect_right(boundaries, line_number) % 2 == 1
@@ -1013,22 +1158,67 @@ def exclProcessSource(
     include_prefixes = tuple(include_branches_sw)
     for fastcov_data in fastcov_sources[source].values():
         for line_number in line_marks:
-            fastcov_data["lines"].pop(line_number, None)
-            fastcov_data["branches"].pop(line_number, None)
+            dropLine(fastcov_data, line_number)
         for line_number in branch_marks:
-            fastcov_data["branches"].pop(line_number, None)
+            dropBranches(fastcov_data, line_number)
+        line_range_lines = {
+            line_number for line_number in fastcov_data["lines"]
+            if excluded(line_number, line_boundaries)
+        }
+        line_range_branches = {
+            line_number for line_number in fastcov_data["branches"]
+            if excluded(line_number, line_boundaries)
+        }
+        for line_number in line_range_lines | line_range_branches:
+            if line_number in line_range_lines:
+                dropLine(fastcov_data, line_number)
+            else:
+                dropBranches(fastcov_data, line_number)
 
-        if line_boundaries:
-            for line_number in [
-                line_number for line_number in fastcov_data["lines"]
-                if excluded(line_number, line_boundaries)
-            ]:
-                fastcov_data["lines"].pop(line_number)
+        if branch_boundaries:
             for line_number in [
                 line_number for line_number in fastcov_data["branches"]
-                if excluded(line_number, line_boundaries)
+                if excluded(line_number, branch_boundaries)
             ]:
-                fastcov_data["branches"].pop(line_number)
+                dropBranches(fastcov_data, line_number)
+
+        exception_lines = exception_branch_marks | {
+            line_number for line_number in fastcov_data["branches"]
+            if excluded(line_number, exception_boundaries)
+        }
+        branch_meta = fastcov_data.get("branch_meta")
+        branch_exceptions = fastcov_data.get("branch_exceptions")
+        for line_number in exception_lines:
+            counts = fastcov_data["branches"].get(line_number)
+            if counts is None:
+                continue
+            meta = None if branch_meta is None else branch_meta.get(line_number)
+            identities = (
+                meta
+                if meta is not None and len(meta) == len(counts)
+                else [_legacyBranchIdentity(index) for index in range(len(counts))]
+            )
+            exception_ids = set() if branch_exceptions is None else set(
+                branch_exceptions.pop(line_number, [])
+            )
+            kept = []
+            for index, identity in enumerate(identities):
+                flagged = _flaggedBlock(identity[0])
+                if identity[:2] in exception_ids or (flagged is not None and flagged[0] == "e"):
+                    continue
+                kept.append(index)
+            if len(kept) == len(counts):
+                continue
+            if not kept:
+                dropBranches(fastcov_data, line_number)
+                continue
+            fastcov_data["branches"][line_number] = [counts[index] for index in kept]
+            if branch_meta is None:
+                branch_meta = fastcov_data.setdefault("branch_meta", {})
+                fastcov_data["branch_meta"] = branch_meta
+            if meta is None:
+                meta = identities
+            branch_meta[line_number] = [meta[index] for index in kept]
 
         if exclude_prefixes or include_prefixes:
             for line_number in [
@@ -1039,13 +1229,13 @@ def exclProcessSource(
                     or (include_prefixes and not source_lines[line_number - 1].lstrip().startswith(include_prefixes))
                 )
             ]:
-                fastcov_data["branches"].pop(line_number)
+                dropBranches(fastcov_data, line_number)
 
-        if line_marks or function_boundaries:
+        if line_marks or line_boundaries:
             for func_name in [
                 func_name for func_name, function_data in fastcov_data["functions"].items()
                 if function_data["start_line"] in line_marks
-                or excluded(function_data["start_line"], function_boundaries)
+                or excluded(function_data["start_line"], line_boundaries)
             ]:
                 fastcov_data["functions"].pop(func_name)
 
@@ -1132,6 +1322,16 @@ def validateSources(
             logging.error(f"Cannot find '{source}'")
 
 
+def _nonNegativeCount(count: int, function_name: Optional[str]) -> int:
+    if count >= 0:
+        return count
+    if function_name:
+        logging.warning(f"Ignoring negative count found in '{function_name}'.")
+    else:
+        logging.warning("Ignoring negative count.")
+    return 0
+
+
 def distillFunction(
     function_raw: GcovFunction,
     functions: Dict[str, FunctionData]
@@ -1139,7 +1339,7 @@ def distillFunction(
     """Record one function's execution count. Returns 1 when a new entry was stored."""
     function_name = function_raw["name"]
     start_line = int(function_raw["start_line"])
-    execution_count = int(function_raw["execution_count"])
+    execution_count = _nonNegativeCount(int(function_raw["execution_count"]), function_name)
     if function_name not in functions:
         functions[function_name] = {
             "start_line": start_line,
@@ -1181,49 +1381,156 @@ def filterExceptionalBranches(branches: List[GcovBranch]) -> List[GcovBranch]:
     return filtered_branches
 
 
+def _enteredSourceBlocks(gcov_branches: List[GcovBranch]) -> Dict[int, bool]:
+    entered: Dict[int, bool] = {}
+    for branch in gcov_branches:
+        raw_block = branch.get("source_block_id")
+        if raw_block is None:
+            continue
+        entered[raw_block] = entered.get(raw_block, False) or int(branch["count"]) > 0
+    return entered
+
+
+def _gcovBranchEvaluated(branch: GcovBranch, line_never_entered: bool, block_entered: Dict[int, bool]) -> bool:
+    raw_block = branch.get("source_block_id")
+    if raw_block is None:
+        return not line_never_entered
+    return block_entered[raw_block]
+
+
+def _legacyBranchIdentity(index: int) -> BranchIdentity:
+    return (str(index // 2), str(index), True)
+
+
+def _gcovBranchIdentity(
+    branch: GcovBranch,
+    groups: Dict[int, int],
+    ordinals: Dict[int, int],
+    block_entered: Dict[int, bool],
+    line_never_entered: bool,
+) -> Tuple[str, str, Optional[int]]:
+    raw_block = branch.get("source_block_id")
+    if raw_block is None:
+        block_token = "0"
+        branch_token = str(ordinals.get(-1, 0))
+        ordinals[-1] = ordinals.get(-1, 0) + 1
+    else:
+        block_number = groups.get(raw_block)
+        if block_number is None:
+            block_number = len(groups)
+            groups[raw_block] = block_number
+            ordinals[raw_block] = 0
+        block_token = str(block_number)
+        branch_token = str(ordinals[raw_block])
+        ordinals[raw_block] += 1
+    evaluated = _gcovBranchEvaluated(branch, line_never_entered, block_entered)
+    count = _nonNegativeCount(int(branch["count"]), None)
+    return block_token, branch_token, count if evaluated else None
+
+
+def _scopedBlock(data: TestCoverage, line_number: int, owner: str, block_token: str) -> str:
+    owners = data.get("capture_branch_owners")
+    if owners is None or owners.get(line_number) is not None:
+        return block_token
+    return _ownedBlockToken(owner, block_token)
+
+
+def _recordGcovBranches(
+    data: TestCoverage,
+    line_number: int,
+    gcov_branches: List[GcovBranch],
+    line_never_entered: bool,
+    raw_branches: List[GcovBranch],
+    function_name: Optional[str],
+) -> int:
+    """Fold one filtered gcov edge list into the line, summing an edge already recorded."""
+    if not gcov_branches:
+        return 0
+    before = len(data["branches"].get(line_number, []))
+    owner = "" if function_name is None else function_name
+    _rememberCaptureOwner(data, line_number, owner)
+    if (
+        len(gcov_branches) == 2
+        and all(branch.get("source_block_id") is None for branch in gcov_branches)
+        and not line_never_entered
+        and _lineBranchMeta(data, line_number) is None
+        and _captureBranchOwner(data, line_number) == owner
+    ):
+        counts = data["branches"].get(line_number)
+        if counts is None:
+            data["branches"][line_number] = [
+                _nonNegativeCount(int(branch["count"]), function_name) for branch in gcov_branches
+            ]
+            for index, branch in enumerate(gcov_branches):
+                if branch.get("throw"):
+                    _noteBranchException(data, line_number, "0", str(index))
+            return 2
+        if len(counts) == 2:
+            counts[0] += _nonNegativeCount(int(gcov_branches[0]["count"]), function_name)
+            counts[1] += _nonNegativeCount(int(gcov_branches[1]["count"]), function_name)
+            for index, branch in enumerate(gcov_branches):
+                if branch.get("throw"):
+                    _noteBranchException(data, line_number, "0", str(index))
+            return 0
+    groups: Dict[int, int] = {}
+    ordinals: Dict[int, int] = {}
+    block_entered = _enteredSourceBlocks(raw_branches)
+    for branch in gcov_branches:
+        block_token, branch_token, taken = _gcovBranchIdentity(
+            branch, groups, ordinals, block_entered, line_never_entered,
+        )
+        block_token = _scopedBlock(data, line_number, owner, block_token)
+        addLcovBranch(data, line_number, block_token, branch_token, taken)
+        if branch.get("throw"):
+            _noteBranchException(data, line_number, block_token, branch_token)
+    return len(data["branches"].get(line_number, [])) - before
+
+
+def _noteBranchException(data: TestCoverage, line_number: int, block: str, branch: str) -> None:
+    stored = data.get("branch_exceptions")
+    if stored is None:
+        stored = {}
+        data["branch_exceptions"] = stored
+    pairs = stored.get(line_number)
+    if pairs is None:
+        pairs = []
+        stored[line_number] = pairs
+    pair = (block, branch)
+    if pair not in pairs:
+        pairs.append(pair)
+
+
 def distillLine(
     line_raw: GcovLine,
-    lines: Dict[int, int],
-    branches: Dict[int, List[int]],
-    include_exceptional_branches: bool
+    data: TestCoverage,
+    include_exceptional_branches: bool,
 ) -> int:
     """Record one line's hit count and branches. Returns how many new entries were stored."""
     added = 0
     line_number = int(line_raw["line_number"])
-    count = int(line_raw["count"])
-    if count < 0:
-        if "function_name" in line_raw and line_raw["function_name"] is not None:
-            logging.warning(f"Ignoring negative count found in '{line_raw['function_name']}'.")
-        else:
-            logging.warning("Ignoring negative count.")
-        count = 0
+    count = _nonNegativeCount(int(line_raw["count"]), line_raw.get("function_name"))
 
+    lines = data["lines"]
     if line_number not in lines:
         lines[line_number] = count
         added += 1
     else:
         lines[line_number] += count
 
-    branches_to_process = line_raw["branches"]
-    if not branches_to_process:
+    raw_branches = line_raw["branches"]
+    if not raw_branches:
         return added
 
+    branches_to_process = raw_branches
     # Filter out exceptional branches by default unless requested otherwise
     if not include_exceptional_branches:
-        branches_to_process = filterExceptionalBranches(branches_to_process)
+        branches_to_process = filterExceptionalBranches(raw_branches)
 
-    # Increment all branch counts
-    for i, branch in enumerate(branches_to_process):
-        if line_number not in branches:
-            branches[line_number] = []
-            added += 1
-        blen = len(branches[line_number])
-        glen = len(branches_to_process)
-        if blen < glen:
-            branches[line_number] += [0] * (glen - blen)
-            added += glen - blen
-        # branch["count"] is int from GcovBranch
-        branches[line_number][i] += int(branch["count"])
+    line_never_entered = bool(line_raw.get("unexecuted_block")) and count == 0
+    added += _recordGcovBranches(
+        data, line_number, branches_to_process, line_never_entered, raw_branches,
+        line_raw.get("function_name"),
+    )
     return added
 
 
@@ -1253,14 +1560,12 @@ def distillSource(
 
     test_coverage = sources[source_name][test_name]
     functions = test_coverage["functions"]
-    lines = test_coverage["lines"]
-    branches = test_coverage["branches"]
 
     for function in functions_raw:
         added += distillFunction(function, functions)
 
     for line in lines_raw:
-        added += distillLine(line, lines, branches, include_exceptional_branches)
+        added += distillLine(line, test_coverage, include_exceptional_branches)
     return added
 
 
@@ -1269,10 +1574,53 @@ _JsonValue = TypeVar("_JsonValue")
 JsonRecordMode = Literal["small", "batch", "legacy"]
 
 
+_JSON_OPTIONAL_FIELDS: Final = frozenset({
+    "branch_meta", "branch_exceptions", "line_checksums", "source_version", "modern_functions",
+})
+
+
+def _jsonBranchExceptionsFast(exceptions: object) -> bool:
+    if not isinstance(exceptions, dict):
+        return False
+    for line_number, pairs in exceptions.items():
+        if (not isinstance(line_number, int)
+                or line_number.bit_length() > JSON_FAST_INT_BITS
+                or not isinstance(pairs, list)):
+            return False
+        for pair in pairs:
+            if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+                    or not isinstance(pair[0], str) or not isinstance(pair[1], str)
+                    or len(pair[0]) + len(pair[1]) > JSON_FAST_FUNCTION_NAME_CHARS):
+                return False
+    return True
+
+
+def _jsonBranchMetaFast(branch_meta: object, branch_count: Dict[int, int]) -> bool:
+    if not isinstance(branch_meta, dict):
+        return False
+    for line_number, rows in branch_meta.items():
+        if (not isinstance(line_number, int)
+                or line_number.bit_length() > JSON_FAST_INT_BITS
+                or not isinstance(rows, list)
+                or len(rows) != branch_count.get(line_number, -1)):
+            return False
+        for row in rows:
+            if (not isinstance(row, (tuple, list))) or len(row) != 3:
+                return False
+            block, branch, evaluated = row
+            if (not isinstance(block, str) or not isinstance(branch, str)
+                    or not isinstance(evaluated, bool)
+                    or len(block) + len(branch) > JSON_FAST_FUNCTION_NAME_CHARS):
+                return False
+    return True
+
+
 def _jsonRecordMode(record: TestCoverage) -> JsonRecordMode:
-    if not isinstance(record, dict) or len(record) != 3:
+    if not isinstance(record, dict):
         return "legacy"
-    if not all(key in record for key in ("functions", "branches", "lines")):
+    fields = set(record)
+    fields.difference_update(_JSON_OPTIONAL_FIELDS)
+    if fields != {"functions", "branches", "lines"}:
         return "legacy"
     functions = record["functions"]
     branches = record["branches"]
@@ -1286,8 +1634,9 @@ def _jsonRecordMode(record: TestCoverage) -> JsonRecordMode:
             return "legacy"
         name_chars += len(function_name)
         if (not isinstance(function, dict)
-                or len(function) != 2
+                or not 2 <= len(function) <= 3
                 or not all(key in function for key in ("start_line", "execution_count"))
+                or any(key not in ("start_line", "execution_count", "end_line") for key in function)
                 or any(not isinstance(value, int) or value.bit_length() > JSON_FAST_INT_BITS
                        for value in function.values())):
             return "legacy"
@@ -1301,6 +1650,24 @@ def _jsonRecordMode(record: TestCoverage) -> JsonRecordMode:
                 not isinstance(count, int) or count.bit_length() > JSON_FAST_INT_BITS
                 for count in branch):
             return "legacy"
+    branch_meta = record.get("branch_meta")
+    if branch_meta is not None and not _jsonBranchMetaFast(
+        branch_meta, {line: len(counts) for line, counts in branches.items()}
+    ):
+        return "legacy"
+    exceptions = record.get("branch_exceptions")
+    if exceptions is not None and not _jsonBranchExceptionsFast(exceptions):
+        return "legacy"
+    checksums = record.get("line_checksums")
+    if checksums is not None and (
+        not isinstance(checksums, dict)
+        or not all(isinstance(line, int) and isinstance(value, str) for line, value in checksums.items())
+    ):
+        return "legacy"
+    if "source_version" in record and not isinstance(record["source_version"], str):
+        return "legacy"
+    if "modern_functions" in record and not isinstance(record["modern_functions"], bool):
+        return "legacy"
     if not all(
         isinstance(line, int) and line.bit_length() <= JSON_FAST_INT_BITS
         and isinstance(count, int) and count.bit_length() <= JSON_FAST_INT_BITS
@@ -1360,8 +1727,18 @@ def _jsonWriteBatchedRecord(record: TestCoverage, f: TextIO) -> None:
             _jsonWriteBatchedMap(f, record["branches"], weighted=True)
         elif key == "functions":
             _jsonWriteBatchedMap(f, record["functions"], weighted=True)
-        else:
+        elif key == "lines":
             _jsonWriteBatchedMap(f, record["lines"])
+        elif key == "branch_meta":
+            _jsonWriteBatchedMap(f, record["branch_meta"], weighted=True)
+        elif key == "branch_exceptions":
+            _jsonWriteBatchedMap(f, record["branch_exceptions"], weighted=True)
+        elif key == "line_checksums":
+            _jsonWriteBatchedMap(f, record["line_checksums"])
+        elif key == "source_version":
+            f.write(json.dumps(record["source_version"]))
+        else:
+            f.write(json.dumps(record["modern_functions"]))
     f.write("}")
 
 
@@ -1375,6 +1752,8 @@ def dumpToJson(intermediate: FastcovReport, output: str) -> None:
             and all(isinstance(test_name, str) for test_name in tests)
             for source, tests in sources.items()
         )
+    if fast_path:
+        finalizeCaptureBranches(intermediate)
     with open(output, "w") as f:
         if not fast_path:
             json.dump(intermediate, f)
@@ -1417,6 +1796,312 @@ def addDicts(dict1: Dict[int, int], dict2: Dict[int, int]) -> Dict[int, int]:
     return dict1
 
 
+def _branchTaken(count: int, evaluated: bool) -> Optional[int]:
+    if evaluated:
+        return count
+    return None
+
+
+def _lineBranchMeta(data: TestCoverage, line_number: int) -> Optional[List[BranchIdentity]]:
+    stored = data.get("branch_meta")
+    if stored is None:
+        return None
+    return stored.get(line_number)
+
+
+def _ensureBranchMeta(data: TestCoverage, line_number: int) -> List[BranchIdentity]:
+    stored = data.get("branch_meta")
+    if stored is None:
+        stored = {}
+        data["branch_meta"] = stored
+    meta = stored.get(line_number)
+    if meta is None:
+        meta = [
+            _legacyBranchIdentity(index)
+            for index in range(len(data["branches"].get(line_number, [])))
+        ]
+        stored[line_number] = meta
+    return meta
+
+
+def _branchIdentityKey(
+    identity: BranchIdentity,
+) -> Tuple[Tuple[int, int, str], Tuple[int, int, str], str]:
+    def part(token: str) -> Tuple[int, int, str]:
+        if token.isascii() and token.isdecimal():
+            significant = token.lstrip("0") or "0"
+            return (0, len(significant), significant)
+        return (1, 0, token)
+
+    block = identity[0]
+    if not block or block[0] not in "efU":
+        return (part(block), part(identity[1]), "")
+    flagged = _flaggedBlock(block)
+    if flagged is None:
+        return ((1, 0, block), part(identity[1]), "")
+    origin, unreachable, digits = flagged
+    significant = digits.lstrip("0") or "0"
+    return ((0, len(significant), significant), part(identity[1]), f"{origin}{unreachable}")
+
+
+def _sortBranchLine(counts: List[int], meta: List[BranchIdentity]) -> None:
+    order = sorted(range(len(meta)), key=lambda index: _branchIdentityKey(meta[index]))
+    if order == list(range(len(meta))):
+        return
+    sorted_counts = [counts[index] for index in order]
+    sorted_meta = [meta[index] for index in order]
+    counts[:] = sorted_counts
+    meta[:] = sorted_meta
+
+
+def addLcovBranch(
+    data: TestCoverage,
+    line_number: int,
+    block: str,
+    branch: str,
+    taken: Optional[int],
+) -> None:
+    """Record one imported BRDA edge, accumulating a repeated identity instead of appending it again."""
+    counts = data["branches"].get(line_number)
+    if counts is None:
+        counts = []
+        data["branches"][line_number] = counts
+    meta = _lineBranchMeta(data, line_number)
+    evaluated = taken is not None
+    identity = (block, branch, evaluated)
+    if meta is None:
+        canonical_index = len(counts)
+        if identity == _legacyBranchIdentity(canonical_index):
+            counts.append(0 if taken is None else taken)
+            return
+        meta = _ensureBranchMeta(data, line_number)
+    for index, existing in enumerate(meta):
+        if existing[0] == block and existing[1] == branch:
+            if taken is None:
+                return
+            counts[index] = taken if not existing[2] else counts[index] + taken
+            meta[index] = (block, branch, True)
+            return
+    counts.append(0 if taken is None else taken)
+    meta.append(identity)
+
+
+_CAPTURE_OWNER_MARK: Final = "\x1ffastcov-owner:"
+
+
+def _tagCaptureLine(data: TestCoverage, line_number: int, owner: Optional[str]) -> None:
+    if owner is None:
+        return
+    meta = _lineBranchMeta(data, line_number)
+    if meta is None:
+        meta = _ensureBranchMeta(data, line_number)
+    for index, identity in enumerate(meta):
+        if not identity[0].startswith(_CAPTURE_OWNER_MARK):
+            meta[index] = (_ownedBlockToken(owner, identity[0]), identity[1], identity[2])
+    _retokenExceptions(data, line_number, owner)
+    owners = data.get("capture_branch_owners")
+    if owners is not None:
+        owners[line_number] = None
+
+
+def _ownedTokens(
+    identities: List[BranchIdentity], owner: Optional[str],
+) -> List[BranchIdentity]:
+    if owner is None:
+        return list(identities)
+    return [
+        (_ownedBlockToken(owner, identity[0]), identity[1], identity[2])
+        for identity in identities
+    ]
+
+
+def _prepareOwnedBranchMerge(
+    base: TestCoverage, overlay: TestCoverage, line_number: int,
+) -> Optional[List[BranchIdentity]]:
+    """Return tagged incoming rows only when two captured functions share the line."""
+    base_owners = base.get("capture_branch_owners")
+    overlay_owners = overlay.get("capture_branch_owners")
+    if (base_owners is None or line_number not in base_owners
+            or overlay_owners is None or line_number not in overlay_owners
+            or line_number not in base["branches"] or line_number not in overlay["branches"]):
+        return None
+    base_owner = base_owners[line_number]
+    overlay_owner = overlay_owners[line_number]
+    if base_owner == overlay_owner:
+        return None
+    _tagCaptureLine(base, line_number, base_owner)
+    overlay_meta = _lineBranchMeta(overlay, line_number)
+    if overlay_meta is None:
+        overlay_meta = [
+            _legacyBranchIdentity(index)
+            for index in range(len(overlay["branches"][line_number]))
+        ]
+    return _ownedTokens(overlay_meta, overlay_owner)
+
+
+def mergeBranchCoverage(base: TestCoverage, overlay: TestCoverage) -> None:
+    """Merge branch rows by recorded identity. Metadata-free lists stay positional."""
+    base_branches = base["branches"]
+    base_sidecar = base.get("branch_meta")
+    overlay_sidecar = overlay.get("branch_meta")
+    for line_number, overlay_counts in overlay["branches"].items():
+        projected = _prepareOwnedBranchMerge(base, overlay, line_number)
+        base_counts = base_branches.get(line_number)
+        base_sidecar = base.get("branch_meta")
+        overlay_sidecar = overlay.get("branch_meta")
+        overlay_meta = projected if projected is not None else (
+            None if overlay_sidecar is None else overlay_sidecar.get(line_number)
+        )
+        if base_counts is None:
+            base_branches[line_number] = list(overlay_counts)
+            if overlay_meta is not None:
+                _ensureBranchMeta(base, line_number)[:] = list(overlay_meta)
+            continue
+        base_meta = None if base_sidecar is None else base_sidecar.get(line_number)
+        if base_meta is None and overlay_meta is None:
+            addLists(base_counts, overlay_counts)
+            continue
+        if base_meta is None:
+            base_meta = _ensureBranchMeta(base, line_number)
+        if overlay_meta is None:
+            overlay_meta = [_legacyBranchIdentity(index) for index in range(len(overlay_counts))]
+        positions = {
+            (identity[0], identity[1]): index
+            for index, identity in enumerate(base_meta)
+        }
+        for index, identity in enumerate(overlay_meta):
+            key = (identity[0], identity[1])
+            base_index = positions.get(key)
+            taken = _branchTaken(overlay_counts[index], identity[2])
+            if base_index is None:
+                positions[key] = len(base_counts)
+                base_counts.append(0 if taken is None else taken)
+                base_meta.append(identity)
+                continue
+            existing = base_meta[base_index]
+            if taken is None:
+                continue
+            if not existing[2]:
+                base_counts[base_index] = taken
+                base_meta[base_index] = (identity[0], identity[1], True)
+                continue
+            base_counts[base_index] += taken
+            base_meta[base_index] = (identity[0], identity[1], True)
+        _sortBranchLine(base_counts, base_meta)
+
+
+def _ownedBlockToken(owner: str, block: str) -> str:
+    return f"{_CAPTURE_OWNER_MARK}{owner}\x1f{block}"
+
+
+def _captureBranchOwner(data: TestCoverage, line_number: int) -> Optional[str]:
+    owners = data.get("capture_branch_owners")
+    if owners is None:
+        return None
+    return owners.get(line_number)
+
+
+def _rememberCaptureOwner(data: TestCoverage, line_number: int, owner: str) -> None:
+    """Keep native block numbers while one function owns the line; tag them when another arrives."""
+    owners = data.get("capture_branch_owners")
+    if owners is None:
+        owners = {}
+        data["capture_branch_owners"] = owners
+    if line_number not in owners:
+        owners[line_number] = owner
+        return
+    current = owners[line_number]
+    if current is None or current == owner:
+        return
+    _tagCaptureLine(data, line_number, current)
+
+
+def _retokenExceptions(data: TestCoverage, line_number: int, owner: str) -> None:
+    exceptions = data.get("branch_exceptions")
+    if exceptions is None:
+        return
+    pairs = exceptions.get(line_number)
+    if pairs is None:
+        return
+    exceptions[line_number] = [
+        pair if pair[0].startswith(_CAPTURE_OWNER_MARK) else (_ownedBlockToken(owner, pair[0]), pair[1])
+        for pair in pairs
+    ]
+
+
+def _ownedIdentityKey(token: str, branch: str) -> Tuple[str, Tuple[int, int, str], Tuple[int, int, str]]:
+    _mark, owner, block = token.split("\x1f", 2)
+    return owner, _branchIdentityKey((block, branch, True))[0], _branchIdentityKey((block, branch, True))[1]
+
+
+def finalizeCaptureBranches(report: FastcovReport) -> None:
+    """Assign one numeric block range per source line after every object has merged."""
+    for tests in report["sources"].values():
+        for coverage in tests.values():
+            owners = coverage.pop("capture_branch_owners", None)
+            if not owners:
+                continue
+            for line_number, owner in owners.items():
+                if owner is not None:
+                    continue
+                _materializeOwnedLine(coverage, line_number)
+
+
+def _materializeOwnedLine(data: TestCoverage, line_number: int) -> None:
+    meta = _lineBranchMeta(data, line_number)
+    counts = data["branches"].get(line_number)
+    if meta is None or counts is None:
+        return
+    order = sorted(
+        range(len(meta)),
+        key=lambda index: _ownedIdentityKey(meta[index][0], meta[index][1]),
+    )
+    assigned: Dict[Tuple[str, str], str] = {}
+    next_block = 0
+    renumbered: List[BranchIdentity] = []
+    for index in order:
+        owner = meta[index][0].split("\x1f", 2)[1]
+        native = meta[index][0].split("\x1f", 2)[2]
+        key = (owner, native)
+        block_token = assigned.get(key)
+        if block_token is None:
+            block_token = str(next_block)
+            assigned[key] = block_token
+            next_block += 1
+        renumbered.append((block_token, meta[index][1], meta[index][2]))
+    data["branches"][line_number] = [counts[index] for index in order]
+    meta[:] = renumbered
+    exceptions = data.get("branch_exceptions")
+    pairs = None if exceptions is None else exceptions.get(line_number)
+    if exceptions is None or pairs is None:
+        return
+    exceptions[line_number] = [
+        (assigned[(pair[0].split("\x1f", 2)[1], pair[0].split("\x1f", 2)[2])], pair[1])
+        for pair in pairs
+    ]
+
+
+def dropBranches(data: TestCoverage, line_number: int) -> None:
+    data["branches"].pop(line_number, None)
+    stored = data.get("branch_meta")
+    if stored is not None:
+        stored.pop(line_number, None)
+    exceptions = data.get("branch_exceptions")
+    if exceptions is not None:
+        exceptions.pop(line_number, None)
+    owners = data.get("capture_branch_owners")
+    if owners is not None:
+        owners.pop(line_number, None)
+
+
+def dropLine(data: TestCoverage, line_number: int) -> None:
+    data["lines"].pop(line_number, None)
+    checksums = data.get("line_checksums")
+    if checksums is not None:
+        checksums.pop(line_number, None)
+    dropBranches(data, line_number)
+
+
 def addLists(list1: List[int], list2: List[int]) -> List[int]:
     """Add list2 onto list1 by index and return list1. list2 is not modified.
 
@@ -1427,6 +2112,176 @@ def addLists(list1: List[int], list2: List[int]) -> List[int]:
     for i, value in enumerate(list2):
         list1[i] += value
     return list1
+
+
+def _mergeFunctionCoverage(base: TestCoverage, overlay: TestCoverage) -> None:
+    base_functions = base["functions"]
+    for function_name, func_cov in overlay["functions"].items():
+        if function_name not in base_functions:
+            base_functions[function_name] = func_cov
+            continue
+        existing = base_functions[function_name]
+        existing["execution_count"] += func_cov["execution_count"]
+        if "end_line" in func_cov and "end_line" not in existing:
+            existing["end_line"] = func_cov["end_line"]
+    if overlay.get("modern_functions") or base.get("modern_functions"):
+        base["modern_functions"] = True
+
+
+def _mergeLineChecksums(base: TestCoverage, overlay: TestCoverage, source: str) -> None:
+    overlay_checksums = overlay.get("line_checksums")
+    if not overlay_checksums:
+        return
+    base_checksums = base.setdefault("line_checksums", {})
+    for line_number, checksum in overlay_checksums.items():
+        existing = base_checksums.get(line_number)
+        if existing is not None and existing != checksum:
+            raise CoverageConflictError(
+                f"Conflicting checksum for {source}:{line_number}: '{existing}' vs '{checksum}'"
+            )
+        base_checksums[line_number] = checksum
+
+
+def _mergeSourceVersion(base: TestCoverage, overlay: TestCoverage, source: str) -> None:
+    overlay_version = overlay.get("source_version")
+    if overlay_version is None:
+        return
+    base_version = base.get("source_version")
+    if base_version is not None and base_version != overlay_version:
+        raise CoverageConflictError(
+            f"Conflicting source version for {source}: '{base_version}' vs '{overlay_version}'"
+        )
+    base["source_version"] = overlay_version
+
+
+def _promotedCaptureOwner(base: TestCoverage, overlay: TestCoverage, line_number: int) -> Optional[str]:
+    owners = overlay.get("capture_branch_owners")
+    if owners is None or line_number not in owners:
+        return None
+    owner = owners[line_number]
+    if owner is None:
+        return None
+    base_owners = base.get("capture_branch_owners")
+    if base_owners is None or line_number not in base_owners or base_owners[line_number] is not None:
+        return None
+    return owner
+
+
+def _mergeBranchExceptions(base: TestCoverage, overlay: TestCoverage) -> None:
+    overlay_exceptions = overlay.get("branch_exceptions")
+    if not overlay_exceptions:
+        return
+    base_exceptions = base.get("branch_exceptions")
+    if base_exceptions is None:
+        base_exceptions = {}
+        base["branch_exceptions"] = base_exceptions
+    for line_number, pairs in overlay_exceptions.items():
+        owner = _promotedCaptureOwner(base, overlay, line_number)
+        incoming = [
+            (_ownedBlockToken(owner, block) if owner is not None else block, branch)
+            for block, branch in pairs
+        ]
+        stored = base_exceptions.get(line_number)
+        if stored is None:
+            base_exceptions[line_number] = incoming
+            continue
+        for pair in incoming:
+            if pair not in stored:
+                stored.append(pair)
+
+
+def _mergeCaptureOwners(base: TestCoverage, overlay: TestCoverage) -> None:
+    overlay_owners = overlay.get("capture_branch_owners")
+    if not overlay_owners:
+        return
+    base_owners = base.get("capture_branch_owners")
+    if base_owners is None:
+        base["capture_branch_owners"] = dict(overlay_owners)
+        return
+    for line_number, owner in overlay_owners.items():
+        if line_number not in base_owners:
+            base_owners[line_number] = owner
+
+
+def _mergeTestCoverage(base: TestCoverage, overlay: TestCoverage, source: str) -> None:
+    base["lines"] = addDicts(base["lines"], overlay["lines"])
+    mergeBranchCoverage(base, overlay)
+    _mergeFunctionCoverage(base, overlay)
+    _mergeLineChecksums(base, overlay, source)
+    _mergeSourceVersion(base, overlay, source)
+    _mergeBranchExceptions(base, overlay)
+    _mergeCaptureOwners(base, overlay)
+
+
+def _unreachableEdges(coverage: TestCoverage) -> Dict[int, Dict[Tuple[str, str, str], str]]:
+    """Map each excluded edge to its canonical block token. Lines without U are absent."""
+    meta = coverage.get("branch_meta")
+    if meta is None:
+        return {}
+    unreachable: Dict[int, Dict[Tuple[str, str, str], str]] = {}
+    for line_number, identities in meta.items():
+        for block, branch, _evaluated in identities:
+            if "U" not in block:
+                continue
+            flagged = _flaggedBlock(block)
+            if flagged is None or flagged[1] != "U":
+                continue
+            unreachable.setdefault(line_number, {})[(flagged[0], flagged[2], branch)] = block
+    return unreachable
+
+
+def _checkBranchFlags(source: str, tests: Dict[str, TestCoverage]) -> None:
+    """Reject a preserved U token that disagrees with a counted edge of the same source."""
+    excluded: Dict[int, Dict[Tuple[str, str, str], str]] = {}
+    for coverage in tests.values():
+        for line_number, edges in _unreachableEdges(coverage).items():
+            excluded.setdefault(line_number, {}).update(edges)
+    if not excluded:
+        return
+    for coverage in tests.values():
+        meta = coverage.get("branch_meta")
+        for line_number, edges in excluded.items():
+            identities = None if meta is None else meta.get(line_number)
+            if identities is None:
+                counts = coverage["branches"].get(line_number)
+                if counts is None:
+                    continue
+                identities = [_legacyBranchIdentity(index) for index in range(len(counts))]
+            for block, branch, _evaluated in identities:
+                if "U" in block:
+                    continue
+                flagged = _flaggedBlock(block)
+                if flagged is None:
+                    continue
+                token = edges.get((flagged[0], flagged[2], branch))
+                if token is None:
+                    continue
+                raise CoverageConflictError(
+                    f"Conflicting unreachable flag for {source}:{line_number}: '{token}' vs '{block}'"
+                )
+
+
+def checkSourceMetadata(report: FastcovReport) -> None:
+    """Reject disagreeing versions, checksums, or unreachable flags for one source."""
+    for source, tests in report["sources"].items():
+        version: Optional[str] = None
+        checksums: Dict[int, str] = {}
+        for coverage in tests.values():
+            candidate = coverage.get("source_version")
+            if candidate is not None:
+                if version is not None and version != candidate:
+                    raise CoverageConflictError(
+                        f"Conflicting source version for {source}: '{version}' vs '{candidate}'"
+                    )
+                version = candidate
+            for line_number, checksum in coverage.get("line_checksums", {}).items():
+                existing = checksums.get(line_number)
+                if existing is not None and existing != checksum:
+                    raise CoverageConflictError(
+                        f"Conflicting checksum for {source}:{line_number}: '{existing}' vs '{checksum}'"
+                    )
+                checksums[line_number] = checksum
+        _checkBranchFlags(source, tests)
 
 
 def combineReports(base: FastcovReport, overlay: FastcovReport) -> None:
@@ -1448,31 +2303,19 @@ def combineReports(base: FastcovReport, overlay: FastcovReport) -> None:
             # Get the existing test coverage data
             base_test_data = base_sources[source][test_name]
 
-            # Combine Line Coverage
-            base_test_data["lines"] = addDicts(base_test_data["lines"], tcov["lines"])
-
-            # Combine Branch Coverage
-            for branch, cov in tcov["branches"].items():
-                if branch not in base_test_data["branches"]:
-                    base_test_data["branches"][branch] = cov
-                else:
-                    base_test_data["branches"][branch] = addLists(base_test_data["branches"][branch], cov)
-
-            # Combine Function Coverage
-            for function_name, func_cov in tcov["functions"].items():
-                if function_name in base_test_data["functions"]:
-                    # Update existing function data
-                    base_test_data["functions"][function_name]["execution_count"] += func_cov["execution_count"]
-                else:
-                    # Add new function data
-                    base_test_data["functions"][function_name] = func_cov
+            _mergeTestCoverage(base_test_data, tcov, source)
 
 
 _LCOV_NUMERIC_RUN: Final = re.compile(
     r"^(?:DA:[0-9]{1,20},[0-9]{1,20}\n)+|"
-    r"^(?:BRDA:[0-9]{1,20},[0-9]{1,20},[0-9]{1,20},[0-9]{1,20}\n)+",
+    r"^(?:BRDA:([0-9]{1,20}),0,0,[0-9]{1,20}\nBRDA:\1,0,1,[0-9]{1,20}\n)+",
     re.MULTILINE,
 )
+_JSON_NEGATIVE_TOKEN: Final = re.compile(
+    r"-(?:[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|Infinity)"
+    r"(?=[ \t\r\n,}\]]|$)"
+)
+_DECIMAL_FIELD: Final = re.compile(r"[0-9]{1,20}")
 
 
 def _iterInfoRuns(f: TextIO) -> Iterable[Tuple[bool, str]]:
@@ -1493,69 +2336,304 @@ def _iterInfoRuns(f: TextIO) -> Iterable[Tuple[bool, str]]:
             yield False, block[end:] + f.readline()
 
 
+def _emptyCoverage() -> TestCoverage:
+    return {"functions": {}, "branches": {}, "lines": {}}
+
+
+def _parseChecksummedDa(payload: str, location: str = "") -> Tuple[int, int, Optional[str]]:
+    line_text, _, remainder = payload.partition(",")
+    count_text, separator, checksum = remainder.partition(",")
+    return int(line_text), tryParseNumber(count_text, location), checksum if separator else None
+
+
+def _recordChecksummedLine(data: TestCoverage, payload: str, location: str = "") -> None:
+    line_number, count, checksum = _parseChecksummedDa(payload, location)
+    data["lines"][line_number] = count
+    if checksum is None:
+        return
+    checksums = data.setdefault("line_checksums", {})
+    existing = checksums.get(line_number)
+    if existing is not None and existing != checksum:
+        raise CoverageConflictError(
+            f"Conflicting checksum for line {line_number}: '{existing}' vs '{checksum}'"
+        )
+    checksums[line_number] = checksum
+
+
+def _appendFastBranches(data: TestCoverage, line: str) -> None:
+    branches = data["branches"]
+    numbers = map(
+        int,
+        line.replace("BRDA:", "").replace(",0,0,", " ").replace(",0,1,", " ").split(),
+    )
+    for line_number, first, _, second in zip(numbers, numbers, numbers, numbers):
+        if line_number in branches:
+            addLcovBranch(data, line_number, "0", "0", first)
+            addLcovBranch(data, line_number, "0", "1", second)
+        else:
+            branches[line_number] = [first, second]
+
+
+def _recordBranch(data: TestCoverage, payload: str, location: str = "") -> None:
+    first_comma = payload.find(",")
+    if first_comma == -1:
+        line_number = int(payload)
+        counts = data["branches"].get(line_number, [])
+        block, branch, _ = _legacyBranchIdentity(len(counts))
+        addLcovBranch(data, line_number, block, branch, tryParseNumber(payload, location))
+        return
+    second_comma = payload.find(",", first_comma + 1)
+    last_comma = payload.rfind(",")
+    if second_comma == -1:
+        second_comma = last_comma
+    line_number = int(payload[:first_comma])
+    block = _canonicalBlockToken(payload[first_comma + 1:second_comma])
+    branch = _canonicalBranchToken(
+        payload[second_comma + 1:last_comma] if second_comma != last_comma else "0"
+    )
+    taken_text = payload[last_comma + 1:]
+    addLcovBranch(
+        data, line_number, block, branch,
+        None if taken_text == "-" else tryParseNumber(taken_text, location),
+    )
+
+
+def _functionRecord(start_line: int, end_line: Optional[int]) -> FunctionData:
+    record: FunctionData = {"start_line": start_line, "execution_count": 0}
+    if end_line is not None:
+        record["end_line"] = end_line
+    return record
+
+
+def _optionalEnd(payload: str) -> Tuple[int, Optional[int], str]:
+    start_text, separator, remainder = payload.partition(",")
+    end_text, end_separator, name = remainder.partition(",")
+    if separator and end_separator and _DECIMAL_FIELD.fullmatch(end_text):
+        return int(start_text), int(end_text), name
+    return int(start_text), None, remainder
+
+
+def _leaderRange(payload: str) -> Tuple[int, Optional[int]]:
+    start_text, separator, remainder = payload.partition(",")
+    end_text, end_separator, _ = remainder.partition(",")
+    if separator and not end_separator and _DECIMAL_FIELD.fullmatch(end_text):
+        return int(start_text), int(end_text)
+    return int(start_text), None
+
+
+def _orderBranchRows(data: TestCoverage) -> None:
+    """Group one section's flagged rows by numeric block. Plain rows stay put."""
+    meta_by_line = data.get("branch_meta")
+    if meta_by_line is None:
+        return
+    for line_number, meta in meta_by_line.items():
+        if not any("U" in identity[0] or identity[0][:1] in "ef" for identity in meta):
+            continue
+        _sortBranchLine(data["branches"][line_number], meta)
+
+
+def _finishSection(
+    report: FastcovReport,
+    pending: TestCoverage,
+    source: str,
+    test_name: str,
+) -> None:
+    if not source:
+        return
+    _orderBranchRows(pending)
+    tests = report["sources"].setdefault(source, {})
+    current = tests.get(test_name)
+    if current is None:
+        tests[test_name] = pending
+        return
+    _mergeTestCoverage(current, pending, source)
+
+
 def parseInfo(path: str) -> FastcovReport:
     """Parse an lcov .info file into fastcov json."""
     fastcov_json: FastcovReport = {"sources": {}}
+    current_test_name = ""
+    current_sf = ""
+    section_test_name = ""
+    pending: Optional[TestCoverage] = None
+    function_leaders: Dict[str, Tuple[int, Optional[int]]] = {}
 
     with open(path) as f:
-        current_test_name: str = ""
-        current_sf: str = ""
-
-        for is_numeric_run, line in _iterInfoRuns(f):
+        first_block = True
+        for is_numeric_run, raw_line in _iterInfoRuns(f):
+            if first_block and raw_line.startswith("\ufeff"):
+                raw_line = raw_line.lstrip("\ufeff")
+            first_block = False
             if is_numeric_run:
-                if line.startswith("DA:"):
-                    numbers = map(int, line.replace("DA:", "").replace(",", " ").split())
-                    current_data["lines"].update(zip(numbers, numbers))
+                if pending is None:
+                    continue
+                if raw_line.startswith("DA:"):
+                    numbers = map(int, raw_line.replace("DA:", "").replace(",", " ").split())
+                    pending["lines"].update(zip(numbers, numbers))
                 else:
-                    fields = iter(line.replace("BRDA:", "").replace(",", " ").split())
-                    branches = current_data["branches"]
-                    for line_number, _, _, count_text in zip(fields, fields, fields, fields):
-                        branches.setdefault(int(line_number), []).append(int(count_text))
+                    _appendFastBranches(pending, raw_line)
                 continue
-            line = line.strip()
+            line = raw_line.strip()
             if line.startswith("DA:"):
-                line_num_str, count_str = line[3:].split(",", maxsplit=1)
-                line_num: int = int(line_num_str)
-                count_val: int = tryParseNumber(count_str)  # Explicit type annotation
-                current_data["lines"][line_num] = count_val
+                if pending is not None:
+                    _recordChecksummedLine(pending, line[3:], f"{path}:{line}")
             elif line.startswith("BRDA:"):
-                first_comma = line.find(",", 5)
-                if first_comma == -1:
-                    line_num = int(line[5:])
-                    count_val = tryParseNumber(line[5:])
-                else:
-                    line_num = int(line[5:first_comma])
-                    count_val = tryParseNumber(line[line.rfind(",") + 1:])  # This returns int
-                if line_num not in current_data["branches"]:
-                    current_data["branches"][line_num] = []
-                current_data["branches"][line_num].append(count_val)  # Should be int now
+                if pending is not None:
+                    _recordBranch(pending, line[5:], f"{path}:{line}")
             elif line.startswith("TN:"):
                 current_test_name = line[3:]
-            elif line.startswith("SF:"):
+            elif line.startswith(("SF:", "KF:")):
+                if pending is not None:
+                    _finishSection(fastcov_json, pending, current_sf, section_test_name)
                 current_sf = line[3:]
-                if current_sf not in fastcov_json["sources"]:
-                    fastcov_json["sources"][current_sf] = {}
-                if current_test_name not in fastcov_json["sources"][current_sf]:
-                    fastcov_json["sources"][current_sf][current_test_name] = {
-                        "functions": {},
-                        "branches": {},
-                        "lines": {},
-                    }
-                current_data: TestCoverage = fastcov_json["sources"][current_sf][current_test_name]
+                section_test_name = current_test_name
+                pending = _emptyCoverage()
+                function_leaders = {}
+            elif line.startswith("VER:"):
+                if pending is not None:
+                    pending["source_version"] = line[4:]
+            elif line.startswith("FNL:"):
+                if pending is None:
+                    continue
+                index, _, payload = line[4:].partition(",")
+                function_leaders[index] = _leaderRange(payload)
+                pending["modern_functions"] = True
+            elif line.startswith("FNA:"):
+                if pending is None or not line[4:]:
+                    continue
+                index, _, remainder = line[4:].partition(",")
+                count_text, separator, name = remainder.partition(",")
+                if not separator or index not in function_leaders:
+                    continue
+                start_line, end_line = function_leaders[index]
+                previous = pending["functions"].get(name)
+                if previous is None:
+                    pending["functions"][name] = _functionRecord(start_line, end_line)
+                elif end_line is not None and "end_line" not in previous:
+                    previous["end_line"] = end_line
+                pending["functions"][name]["execution_count"] += tryParseNumber(
+                    count_text, f"{path}:{line}"
+                )
+                pending["modern_functions"] = True
             elif line.startswith("FN:"):
-                line_nums, function_name = line[3:].rsplit(",", maxsplit=1)
-                line_num_start = line_nums.split(",")[0]
-                current_data["functions"][function_name] = {
-                    "start_line": tryParseNumber(line_num_start),
-                    "execution_count": 0
-                }
+                if pending is None:
+                    continue
+                start_line, end_line, function_name = _optionalEnd(line[3:])
+                if not function_name:
+                    continue
+                previous = pending["functions"].get(function_name)
+                record = _functionRecord(start_line, end_line)
+                if previous is not None:
+                    record["execution_count"] = previous["execution_count"]
+                pending["functions"][function_name] = record
             elif line.startswith("FNDA:"):
-                count_str, function_name = line[5:].split(",", maxsplit=1)
-                count: int = tryParseNumber(count_str)  # Explicit type annotation
-                if function_name in current_data["functions"]:
-                    current_data["functions"][function_name]["execution_count"] = count
+                if pending is None:
+                    continue
+                count_text, separator, function_name = line[5:].partition(",")
+                if not separator or function_name not in pending["functions"]:
+                    continue
+                pending["functions"][function_name]["execution_count"] += tryParseNumber(
+                    count_text, f"{path}:{line}"
+                )
+            elif line == "end_of_record":
+                if pending is not None:
+                    _finishSection(fastcov_json, pending, current_sf, section_test_name)
+                pending = None
+                function_leaders = {}
+        if pending is not None:
+            _finishSection(fastcov_json, pending, current_sf, section_test_name)
 
+    checkSourceMetadata(fastcov_json)
     return fastcov_json
+
+
+def _jsonBranchExceptions(raw: object) -> Dict[int, List[Tuple[str, str]]]:
+    if not isinstance(raw, dict):
+        return {}
+    normalized: Dict[int, List[Tuple[str, str]]] = {}
+    for line_key, pairs in raw.items():
+        identities: List[Tuple[str, str]] = []
+        if isinstance(pairs, list):
+            for pair in pairs:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    identities.append((
+                        _canonicalBlockToken(str(pair[0])),
+                        _canonicalBranchToken(str(pair[1])),
+                    ))
+        normalized[int(line_key)] = identities
+    return normalized
+
+
+def _jsonBranchMeta(raw: object) -> Tuple[Dict[int, List[BranchIdentity]], Set[int]]:
+    if not isinstance(raw, dict):
+        return {}, set()
+    normalized: Dict[int, List[BranchIdentity]] = {}
+    folded_lines: Set[int] = set()
+    for line_key, rows in raw.items():
+        identities: List[BranchIdentity] = []
+        changed = False
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, (list, tuple)) and len(row) == 3 and isinstance(row[2], bool):
+                    block = str(row[0])
+                    branch = str(row[1])
+                    canonical_block = _canonicalBlockToken(block) if _maybePadded(block) else block
+                    canonical_branch = _canonicalBranchToken(branch) if _maybePadded(branch) else branch
+                    changed = changed or canonical_block is not block or canonical_branch is not branch
+                    identities.append((canonical_block, canonical_branch, row[2]))
+        line_number = int(line_key)
+        normalized[line_number] = identities
+        if changed:
+            folded_lines.add(line_number)
+    return normalized, folded_lines
+
+
+def _coalesceBranchRows(counts: List[int], meta: List[BranchIdentity]) -> Tuple[List[int], List[BranchIdentity]]:
+    """Fold one imported line's canonical duplicates. A dash yields to a counted hit."""
+    folded_counts: List[int] = []
+    folded_meta: List[BranchIdentity] = []
+    positions: Dict[Tuple[str, str], int] = {}
+    for index, identity in enumerate(meta):
+        key = (identity[0], identity[1])
+        stored = positions.get(key)
+        if stored is None:
+            positions[key] = len(folded_counts)
+            folded_counts.append(counts[index])
+            folded_meta.append(identity)
+            continue
+        if not identity[2]:
+            continue
+        existing = folded_meta[stored]
+        folded_counts[stored] = counts[index] if not existing[2] else folded_counts[stored] + counts[index]
+        folded_meta[stored] = (existing[0], existing[1], True)
+    return folded_counts, folded_meta
+
+
+def _rejectNegativeJsonCounts(report: FastcovReport, path: str) -> None:
+    for source, tests in report["sources"].items():
+        for test_name, coverage in tests.items():
+            for line_number, count in coverage["lines"].items():
+                if isinstance(count, (int, float)) and count < 0:
+                    raise NegativeCoverageCountError(
+                        f"Negative line coverage count {count} in {path} at "
+                        f"{source}:{line_number}"
+                    )
+            for line_number, counts in coverage["branches"].items():
+                branch_counts = counts if isinstance(counts, list) else [counts]
+                for branch_number, count in enumerate(branch_counts):
+                    if isinstance(count, (int, float)) and count < 0:
+                        raise NegativeCoverageCountError(
+                            f"Negative branch coverage count {count} in {path} at "
+                            f"{source}:{line_number} branch {branch_number}"
+                        )
+            for function_name, function in coverage["functions"].items():
+                if isinstance(function, dict):
+                    function_count = function.get("execution_count")
+                    if isinstance(function_count, (int, float)) and function_count < 0:
+                        raise NegativeCoverageCountError(
+                            f"Negative function coverage count {function_count} in {path} at "
+                            f"{source}:{test_name} function '{function_name}'"
+                        )
 
 
 def convertKeysToInt(report: FastcovReport) -> None:
@@ -1564,6 +2642,24 @@ def convertKeysToInt(report: FastcovReport) -> None:
             report_data = report["sources"][source][test_name]
             report_data["lines"] = {int(k): v for k, v in report_data["lines"].items()}
             report_data["branches"] = {int(k): v for k, v in report_data["branches"].items()}
+            checksums = report_data.get("line_checksums")
+            if checksums is not None:
+                report_data["line_checksums"] = {int(k): v for k, v in checksums.items()}
+            raw_meta = report_data.get("branch_meta")
+            if raw_meta is not None:
+                meta, folded_lines = _jsonBranchMeta(raw_meta)
+                if folded_lines:
+                    branches = report_data["branches"]
+                    for line_number in folded_lines:
+                        counts = branches.get(line_number)
+                        identities = meta.get(line_number)
+                        if not isinstance(counts, list) or identities is None or len(counts) != len(identities):
+                            continue
+                        branches[line_number], meta[line_number] = _coalesceBranchRows(counts, identities)
+                report_data["branch_meta"] = meta
+            raw_exceptions = report_data.get("branch_exceptions")
+            if raw_exceptions is not None:
+                report_data["branch_exceptions"] = _jsonBranchExceptions(raw_exceptions)
 
 
 def parseAndCombine(paths: List[str]) -> FastcovReport:
@@ -1572,8 +2668,13 @@ def parseAndCombine(paths: List[str]) -> FastcovReport:
     for path in paths:
         if path.endswith(".json"):
             with open(path) as f:
-                report = cast(FastcovReport, json.load(f))
+                raw_json = f.read()
+            has_negative_token = _JSON_NEGATIVE_TOKEN.search(raw_json) is not None
+            report = cast(FastcovReport, json.loads(raw_json))
+            del raw_json
             # JSON keys are strings; .info keys are parsed as ints.
+            if has_negative_token:
+                _rejectNegativeJsonCounts(report, path)
             convertKeysToInt(report)
         elif path.endswith(".info"):
             report = parseInfo(path)
@@ -1591,6 +2692,7 @@ def parseAndCombine(paths: List[str]) -> FastcovReport:
 
     if base_report is None:
         return {"sources": {}}
+    checkSourceMetadata(base_report)
     return base_report
 
 
@@ -1795,12 +2897,16 @@ def main() -> None:
         os.environ["GCOV_PREFIX"] = args.gcov_prefix
 
     # Get report from appropriate source
-    if args.combine:
-        fastcov_json = getCombineCoverage(args)
-        skip_exclusion_markers = not args.scan_exclusion_markers
-    else:
-        fastcov_json = getGcovCoverage(args)
-        skip_exclusion_markers = args.skip_exclusion_markers
+    try:
+        if args.combine:
+            fastcov_json = getCombineCoverage(args)
+            skip_exclusion_markers = not args.scan_exclusion_markers
+        else:
+            fastcov_json = getGcovCoverage(args)
+            skip_exclusion_markers = args.skip_exclusion_markers
+    except CoverageConflictError as error:
+        logging.error("%s", error)
+        sys.exit(1)
 
     # Scan for exclusion markers
     if not skip_exclusion_markers:
