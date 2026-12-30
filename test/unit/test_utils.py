@@ -665,3 +665,277 @@ def test_cli_keeps_valid_gcov_records_after_malformed_stdout(tmp_path: Path) -> 
         str(coverage_files[1]) in line and "(2/3)" in line
         for line in result.stderr.splitlines()
     )
+
+
+def test_cli_rejects_nonzero_gcov_exit_after_valid_output(tmp_path: Path) -> None:
+    gcov = tmp_path / "gcov"
+    gcov.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"-v\" ]; then\n"
+        "    printf '%s\\n' 'gcov (GCC) 12.2.0'\n"
+        "    exit 0\n"
+        "fi\n"
+        "printf '%s\\n' \\\n"
+        "  '{\"current_working_directory\":\"/src\",\"files\":[{\"file\":\"example.cpp\",\"functions\":[],\"lines\":[{\"line_number\":10,\"count\":1,\"branches\":[],\"function_name\":null}]}]}'\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    os.chmod(gcov, 0o755)
+    coverage_file = tmp_path / "failed.gcda"
+    coverage_file.write_text("")
+    output = tmp_path / "coverage.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "-B", str(Path(__file__).parents[2] / "fastcov.py"),
+            "-g", str(gcov), "-X", "-j", "1", "-f", str(coverage_file),
+            "-o", str(output),
+        ],
+        cwd=tmp_path, capture_output=True, text=True, check=False, timeout=10,
+    )
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert result.returncode == 7
+    assert report["sources"]["/src/example.cpp"][""]["lines"] == {"10": 1}
+    assert "gcov exited with status 2" in result.stderr
+
+
+def test_cli_rejects_missing_gcno_record_and_keeps_valid_data(tmp_path: Path) -> None:
+    gcov = tmp_path / "gcov"
+    gcov.write_text(
+        "import json, os, sys\n"
+        "if sys.argv[1:] == ['-v']:\n"
+        "    print('gcov (GCC) 11.5.0')\n"
+        "    raise SystemExit(0)\n"
+        "for path in sys.argv[1:]:\n"
+        "    if path.startswith('-'):\n"
+        "        continue\n"
+        "    if os.path.basename(path).startswith('missing'):\n"
+        "        print(json.dumps({'data_file': path}), flush=True)\n"
+        "    else:\n"
+        "        print(json.dumps({\n"
+        "            'current_working_directory': '/src',\n"
+        "            'files': [{'file': 'valid.cpp', 'functions': [], 'lines': [\n"
+        "                {'line_number': 7, 'count': 2, 'branches': [], 'function_name': None}\n"
+        "            ]}],\n"
+        "        }), flush=True)\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "gcov.sh"
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {gcov} \"$@\"\n", encoding="utf-8")
+    os.chmod(wrapper, 0o755)
+    coverage_files = [tmp_path / name for name in ("valid.gcda", "missing.gcda")]
+    for path in coverage_files:
+        path.write_text("")
+    output = tmp_path / "coverage.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "-B", str(Path(__file__).parents[2] / "fastcov.py"),
+            "-g", str(wrapper), "-X", "-j", "1", "-f",
+            *(str(path) for path in coverage_files), "-o", str(output),
+        ],
+        cwd=tmp_path, capture_output=True, text=True, check=False, timeout=10,
+    )
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert result.returncode == 8
+    assert report["sources"]["/src/valid.cpp"][""]["lines"] == {"7": 2}
+    assert f"'{coverage_files[1].name}'" in result.stderr
+    assert "--gcno-directory" in result.stderr
+    assert "Processed 1 .gcov files (2 total, 1 skipped)" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["mixed", "trailing", "baseline"])
+def test_cli_rejects_stale_gcov_data_but_keeps_usable_coverage(tmp_path: Path, mode: str) -> None:
+    gcov = tmp_path / "fake gcov.py"
+    gcov.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[2:] == ['-v']:\n"
+        "    print('gcov (GCC) 11.5.0')\n"
+        "    raise SystemExit(0)\n"
+        "mode = sys.argv[1]\n"
+        "inputs = [Path(arg) for arg in sys.argv[2:] if not arg.startswith('-')]\n"
+        "def mismatch(path):\n"
+        "    print(f'./{path}:stamp mismatch with notes file', file=sys.stderr, flush=True,\n"
+        "          end='' if mode == 'trailing' else '\\n')\n"
+        "stale = next((path for path in inputs if path.parent.name == 'stale'), None)\n"
+        "if stale is not None and mode == 'mixed':\n"
+        "    mismatch(stale)\n"
+        "for path in inputs:\n"
+        "    name = path.parent.name\n"
+        "    if name == 'stale' and mode == 'trailing':\n"
+        "        continue\n"
+        "    if path.suffix == '.gcno':\n"
+        "        print(f'{path.with_suffix(\".gcda\")}:cannot open data file, assuming not executed',\n"
+        "              file=sys.stderr, flush=True)\n"
+        "    count = {'valid': 2, 'other': 3, 'stale': 0, 'baseline': 0}[name]\n"
+        "    print(json.dumps({\n"
+        "        'data_file': str(path.absolute()), 'current_working_directory': os.getcwd(),\n"
+        "        'files': [{'file': name + '.cpp', 'functions': [], 'lines': [\n"
+        "            {'line_number': 7, 'count': count, 'branches': [], 'function_name': None}\n"
+        "        ]}],\n"
+        "    }), flush=True)\n"
+        "if stale is not None and mode == 'trailing':\n"
+        "    os.close(sys.stdout.fileno())\n"
+        "    mismatch(stale)\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "gcov.sh"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{gcov}" {mode} "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    workdir = tmp_path / "build"
+    names = ("baseline",) if mode == "baseline" else ("valid", "stale", "other")
+    suffix = ".gcno" if mode == "baseline" else ".gcda"
+    inputs = [Path(name) / ("data" + suffix) for name in names]
+    for path in inputs:
+        (workdir / path).parent.mkdir(parents=True)
+        (workdir / path).touch()
+    output = tmp_path / "coverage.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "-B", str(Path(__file__).parents[2] / "fastcov.py"),
+            "-g", str(wrapper), "-X", "-j2", "-m1", "-c", str(workdir),
+            *(["--process-gcno"] if mode == "baseline" else []),
+            "-f", *(str(path) for path in inputs), "-o", str(output),
+        ],
+        cwd=tmp_path, capture_output=True, text=True, check=False, timeout=10,
+    )
+
+    assert result.returncode == (0 if mode == "baseline" else 7), result.stderr
+    report = json.loads(output.read_text(encoding="utf-8"))
+    expected = {"baseline": 0} if mode == "baseline" else {"valid": 2, "other": 3}
+    assert {source: data[""]["lines"] for source, data in report["sources"].items()} == {
+        str(workdir / f"{name}.cpp"): {"7": count} for name, count in expected.items()
+    }
+    if mode != "baseline":
+        assert "stale/data.gcda:stamp mismatch with notes file" in result.stderr
+        assert "rerun" in result.stderr
+    if mode == "mixed":
+        assert "Processed 2 .gcov files (3 total, 1 skipped)" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("mode", "operands", "has_notes", "expected_code", "keeps_zero"),
+    [
+        ("notes-first", ("counters/missing/data.gcno", "counters/missing/data.gcda"), True, 7, True),
+        ("counter-first", ("counters/missing/data.gcda", "counters/missing/data.gcno"), True, 7, True),
+        ("missing-only", ("counters/missing/data.gcda",), True, 7, False),
+        ("both-missing", ("counters/missing/data.gcda",), False, 8, False),
+        ("notes-baseline", ("counters/missing/data.gcno",), True, 0, True),
+    ],
+)
+def test_cli_keeps_explicit_same_stem_gcno_record_and_skips_missing_gcda(
+    tmp_path: Path,
+    mode: str,
+    operands: tuple[str, ...],
+    has_notes: bool,
+    expected_code: int,
+    keeps_zero: bool,
+) -> None:
+    gcov = tmp_path / "fake gcov.py"
+    gcov.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1:] == ['-v']:\n"
+        "    print('gcov (GCC) 11.5.0')\n"
+        "    raise SystemExit(0)\n"
+        "inputs = [Path(raw) for raw in sys.argv[2:] if not raw.startswith('-')]\n"
+        "seen = set()\n"
+        "for path in inputs:\n"
+        "    stem = path.with_suffix('')\n"
+        "    if stem in seen:\n"
+        "        print(json.dumps({'data_file': str(path.absolute()), 'current_working_directory': os.getcwd(), 'files': []}), flush=True)\n"
+        "        continue\n"
+        "    seen.add(stem)\n"
+        "    note = path.with_suffix('.gcno')\n"
+        "    data = path.with_suffix('.gcda')\n"
+        "    if not data.is_file():\n"
+        "        print(f'{data}:cannot open data file, assuming not executed', file=sys.stderr, flush=True)\n"
+        "    if not note.is_file():\n"
+        "        print(json.dumps({'data_file': str(path.absolute()), 'files': []}), flush=True)\n"
+        "        continue\n"
+        "    print(json.dumps({'data_file': str(path.absolute()), 'current_working_directory': os.getcwd(),\n"
+        "        'files': [{'file': path.stem + '.cpp', 'functions': [], 'lines': [\n"
+        "            {'line_number': 7, 'count': 0, 'branches': [], 'function_name': None}\n"
+        "        ]}]}), flush=True)\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "gcov.sh"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{gcov}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    workdir = tmp_path / "build"
+    (workdir / "counters" / "missing").mkdir(parents=True)
+    if has_notes:
+        (workdir / "counters" / "missing" / "data.gcno").touch()
+    output = tmp_path / f"{mode}.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "-B", str(Path(__file__).parents[2] / "fastcov.py"),
+            "-g", str(wrapper), "-X", "-j", "1", "-c", str(workdir),
+            "--process-gcno", "-f", *operands, "-o", str(output),
+        ],
+        cwd=tmp_path, capture_output=True, text=True, check=False, timeout=10,
+    )
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert result.returncode == expected_code, result.stderr
+    if keeps_zero:
+        assert {
+            source: data[""]["lines"]
+            for source, data in report["sources"].items()
+        } == {str(workdir / "data.cpp"): {"7": 0}}
+    else:
+        assert report["sources"] == {}
+    if mode == "missing-only":
+        assert "data.gcda" in result.stderr
+
+
+def test_cli_stages_split_relative_gcda_against_compiler_directory(tmp_path: Path) -> None:
+    gcov = tmp_path / "fake gcov.py"
+    gcov.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1:] == ['-v']:\n"
+        "    print('gcov (GCC) 11.5.0')\n"
+        "    raise SystemExit(0)\n"
+        "for raw in sys.argv[2:]:\n"
+        "    if raw.startswith('-'):\n"
+        "        continue\n"
+        "    path = Path(raw)\n"
+        "    note = path.with_suffix('.gcno')\n"
+        "    assert path.is_file() and note.is_file(), (path, note)\n"
+        "    print(json.dumps({'data_file': str(path.absolute()), 'current_working_directory': os.getcwd(),\n"
+        "        'files': [{'file': 'valid.cpp', 'functions': [], 'lines': [\n"
+        "            {'line_number': 7, 'count': 2, 'branches': [], 'function_name': None}\n"
+        "        ]}]}), flush=True)\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "gcov.sh"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{gcov}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    workdir = tmp_path / "work"
+    (workdir / "counters" / "valid").mkdir(parents=True)
+    (workdir / "notes" / "valid").mkdir(parents=True)
+    (workdir / "counters" / "valid" / "data.gcda").touch()
+    (workdir / "notes" / "valid" / "data.gcno").touch()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    output = tmp_path / "coverage.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "-B", str(Path(__file__).parents[2] / "fastcov.py"),
+            "-g", str(wrapper), "-X", "-j", "1", "-c", str(workdir),
+            "-d", str(workdir / "counters"), "-G", str(workdir / "notes"),
+            "-f", "counters/valid/data.gcda", "-o", str(output),
+        ],
+        cwd=elsewhere, capture_output=True, text=True, check=False, timeout=10,
+    )
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert result.returncode == 0, result.stderr
+    assert report["sources"][str(workdir / "valid.cpp")][""]["lines"] == {"7": 2}

@@ -475,33 +475,61 @@ def _prepare_merged_chunk(
     search_dir: str,
     tmpdir: str,
 ) -> Tuple[str, List[str]]:
-    """Create a temporary directory with both .gcda and .gcno files.
+    """Stage inputs with matching notes from ``gcno_dir`` in private siblings.
 
-    When .gcda and .gcno live in separate directory trees (e.g. CMake build/
-    dir vs test-case dir), gcov cannot find the .gcno file and produces
-    incomplete JSON.  This function mirrors the common relative path structure
-    under *tmpdir* and symlinks both file types into it so that gcov finds
-    the .gcno sibling naturally.
-
-    Returns (*tmpdir*, *new_chunk*) where *new_chunk* contains the symlinked
-    paths gcov should receive.
+    Each original object directory receives a private numeric directory so
+    gcov can resolve sibling notes without allowing paths outside ``tmpdir``.
     """
+
     new_chunk: List[str] = []
-    for gcda_path in chunk:
-        rel = os.path.relpath(gcda_path, search_dir)
+    search_dir = os.path.abspath(search_dir)
+    gcno_dir = os.path.abspath(gcno_dir)
+    explicit_inputs = {os.path.abspath(path) for path in chunk}
+    explicit_notes = {
+        os.path.splitext(path)[0] for path in explicit_inputs if path.endswith(GCOV_GCNO_EXT)
+    }
+    staged_dirs: Dict[str, str] = {}
+    staged_destinations: Set[str] = set()
+    created_dirs: Set[str] = set()
 
-        dst_gcda = os.path.join(tmpdir, rel)
-        os.makedirs(os.path.dirname(dst_gcda), exist_ok=True)
-        os.symlink(gcda_path, dst_gcda)
-        new_chunk.append(dst_gcda)
+    def source_path(input_path: str) -> str:
+        if os.path.isabs(input_path):
+            return os.path.abspath(input_path)
+        return os.path.abspath(os.path.join(search_dir, input_path))
 
-        # Mirror the matching .gcno alongside it
-        gcno_rel = rel.replace('.gcda', '.gcno')
-        src_gcno = os.path.join(gcno_dir, gcno_rel)
-        if os.path.exists(src_gcno):
-            dst_gcno = os.path.join(tmpdir, gcno_rel)
-            os.makedirs(os.path.dirname(dst_gcno), exist_ok=True)
-            os.symlink(src_gcno, dst_gcno)
+    def stage(path: str, staged_dir: str) -> str:
+        destination = os.path.abspath(os.path.join(tmpdir, staged_dir, os.path.basename(path)))
+        parent = os.path.dirname(destination)
+        if parent not in created_dirs:
+            os.makedirs(parent, exist_ok=True)
+            created_dirs.add(parent)
+        if destination not in staged_destinations:
+            os.symlink(path, destination)
+            staged_destinations.add(destination)
+        return destination
+
+    for input_path in chunk:
+        path = source_path(input_path)
+        object_dir = os.path.dirname(path)
+        staged_dir = staged_dirs.get(object_dir)
+        if staged_dir is None:
+            staged_dir = os.path.join("objects", str(len(staged_dirs)))
+            staged_dirs[object_dir] = staged_dir
+        staged_path = stage(path, staged_dir)
+        new_chunk.append(staged_path)
+
+        if path.endswith(GCOV_GCDA_EXT):
+            stem = os.path.splitext(path)[0]
+            note_path = stem + GCOV_GCNO_EXT
+            if stem not in explicit_notes:
+                note_rel = os.path.splitext(os.path.relpath(path, search_dir))[0] + GCOV_GCNO_EXT
+                note_path = os.path.join(gcno_dir, note_rel)
+            if os.path.exists(note_path) or note_path in explicit_inputs:
+                stage(note_path, staged_dir)
+        elif path.endswith(GCOV_GCNO_EXT):
+            counter_path = os.path.splitext(path)[0] + GCOV_GCDA_EXT
+            if os.path.exists(counter_path) and counter_path not in explicit_inputs:
+                stage(counter_path, staged_dir)
 
     return tmpdir, new_chunk
 
@@ -549,78 +577,169 @@ def gcovWorker(
                 prefix="fastcov_",
                 dir=_pick_tmp_dir(len(chunk) * 65536, gcno_dir),
             )
+            source_chunk = [
+                path if os.path.isabs(path) else os.path.abspath(os.path.join(workdir, path))
+                for path in chunk
+            ]
             _, merged_chunk = _prepare_merged_chunk(
-                chunk, gcno_dir, args.directory, tmpdir,
+                source_chunk, gcno_dir, args.directory, tmpdir,
             )
             gcov_input = merged_chunk
         else:
             gcov_input = chunk
 
-        p = subprocess.Popen(
+        def dataPath(path: str) -> str:
+            absolute_path = path if os.path.isabs(path) else os.path.join(workdir, path)
+            return os.path.splitext(os.path.abspath(absolute_path))[0] + GCOV_GCDA_EXT
+
+        # A regular file cannot block gcov waiting for us to drain stderr while reading stdout.
+        with tempfile.TemporaryFile(mode="w+b") as stderr, subprocess.Popen(
             [gcov_bin] + gcov_args + gcov_input,
             cwd=workdir,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL
-        )
-
-        # Ensure stdout is not None
-        if p.stdout is None:
-            logging.error("Failed to get stdout from gcov process")
-            setExitCode("bad_chunk_file")
-            return
-
-        i = -1
-        for line in iter(p.stdout.readline, b''):
-            i += 1
-            try:
-                intermediate_json = cast(GcovJsonOutput, json.loads(line.decode(encoding)))
-            except json.decoder.JSONDecodeError as e:
-                logging.error(f"Could not process chunk file '{gcov_input[i]}' ({i+1}/{len(gcov_input)})")
-                logging.error(str(e))
-                setExitCode("bad_chunk_file")
-                continue
-            finally:
-                del line
-
-            if "current_working_directory" not in intermediate_json:
-                gcda_name = os.path.basename(
-                    intermediate_json.get("data_file", gcov_input[i] if i < len(gcov_input) else "?")
-                )
-                # When processing .gcda files (normal mode), missing
-                # current_working_directory usually means the .gcno file is in a
-                # different tree — warn and skip gracefully.  When processing
-                # .gcno files (--process-gcno mode), the error is more likely
-                # genuine (corrupt/empty file), so preserve the error exit code.
-                logging.warning(f"Missing 'current_working_directory' for '{gcda_name}' "
-                               f"— gcov could not find source files (try --gcno-directory)")
-                if args.use_gcno:
-                    setExitCode("missing_json_key")
-                gcovs_skipped += 1
-                del intermediate_json
-                continue
-
-            intermediate_json_files = processGcovs(
-                args.cdirectory,
-                intermediate_json["files"],
-                intermediate_json["current_working_directory"],
-                gcov_filter_options
+            stderr=stderr,
+            env={**os.environ, "LC_ALL": "C"},
+        ) as p:
+            stderr_fd = stderr.fileno()
+            stderr_offset = 0
+            pending_stderr: Optional[bytes] = b""
+            diagnostic_pattern = re.compile(
+                rb"(.+\.gcda):(stamp mismatch with notes file|cannot open data file, assuming not executed)"
             )
+            original_inputs: Optional[Dict[str, List[str]]] = None
+            required_counters: Set[str] = set()
+            requested_notes: Set[str] = set()
+            drop_paths: Set[str] = set()
+            saw_fatal_capture_error = False
 
-            for f in intermediate_json_files:
-                pending_entries += distillSource(
-                    f, base_report["sources"], args.test_name, getattr(args, 'xbranchcoverage', False)
+            def readCaptureDiagnostics(final: bool = False) -> None:
+                nonlocal stderr_offset, pending_stderr, original_inputs, saw_fatal_capture_error
+                # Snapshot the length; pread leaves gcov's write position alone.
+                end = os.fstat(stderr_fd).st_size
+                block_size = 64 * 1024
+                while stderr_offset < end or (final and pending_stderr):
+                    if stderr_offset < end:
+                        block = os.pread(stderr_fd, min(block_size, end - stderr_offset), stderr_offset)
+                        stderr_offset += len(block)
+                    else:
+                        block = b"\n"
+                    *lines, tail = block.split(b"\n")
+                    if not lines:
+                        # Keep at most one partial path-sized line, even for noisy gcov wrappers.
+                        if pending_stderr is not None:
+                            pending_stderr = pending_stderr + tail
+                            if len(pending_stderr) > block_size:
+                                pending_stderr = None
+                        continue
+                    if pending_stderr is None:
+                        del lines[0]
+                    else:
+                        lines[0] = pending_stderr + lines[0]
+                    pending_stderr = tail
+                    for diagnostic in lines:
+                        match = diagnostic_pattern.fullmatch(diagnostic)
+                        if match is None:
+                            continue
+                        if original_inputs is None:
+                            original_inputs = {}
+                            for operand, path in zip(gcov_input, chunk):
+                                key = dataPath(operand)
+                                original_inputs.setdefault(key, []).append(path)
+                                if path.endswith(GCOV_GCDA_EXT):
+                                    required_counters.add(key)
+                                elif path.endswith(GCOV_GCNO_EXT):
+                                    requested_notes.add(key)
+                        path = os.fsdecode(match[1])
+                        key = dataPath(path)
+                        original_paths = original_inputs.get(key, [])
+                        original_path = next(
+                            (candidate for candidate in original_paths if candidate.endswith(GCOV_GCDA_EXT)),
+                            original_paths[0] if original_paths else path,
+                        )
+                        message = match[2]
+                        if message == b"stamp mismatch with notes file":
+                            saw_fatal_capture_error = True
+                            drop_paths.add(key)
+                            if tmpdir is not None:
+                                path = original_path
+                            logging.error(
+                                "gcov: %s:stamp mismatch with notes file; rebuild and rerun tests to regenerate matching .gcno and .gcda files",
+                                path,
+                            )
+                        elif key in required_counters:
+                            saw_fatal_capture_error = True
+                            if key not in requested_notes:
+                                drop_paths.add(key)
+                            if tmpdir is not None:
+                                path = original_path
+                            logging.error("gcov: %s:cannot open data file, assuming not executed", path)
+
+            assert p.stdout is not None
+            for i, line in enumerate(iter(p.stdout.readline, b'')):
+                # Native GCC writes the stamp diagnostic before the affected JSON record.
+                readCaptureDiagnostics()
+                try:
+                    intermediate_json = cast(GcovJsonOutput, json.loads(line.decode(encoding)))
+                except json.decoder.JSONDecodeError as e:
+                    logging.error(f"Could not process chunk file '{gcov_input[i]}' ({i+1}/{len(gcov_input)})")
+                    logging.error(str(e))
+                    setExitCode("bad_chunk_file")
+                    continue
+                finally:
+                    del line
+
+                if "current_working_directory" not in intermediate_json:
+                    data_file = intermediate_json.get("data_file", gcov_input[i] if i < len(gcov_input) else "")
+                    data_file_name = os.path.basename(data_file) if isinstance(data_file, str) else "?"
+                    logging.warning(f"Missing 'current_working_directory' for '{data_file_name}' "
+                                   f"— gcov could not find source files (try --gcno-directory)")
+                    setExitCode("missing_json_key")
+                    gcovs_total += 1
+                    gcovs_skipped += 1
+                    del intermediate_json
+                    continue
+
+                if drop_paths:
+                    data_file = intermediate_json.get("data_file", gcov_input[i] if i < len(gcov_input) else "")
+                else:
+                    data_file = ""
+                if drop_paths and isinstance(data_file, str) and dataPath(data_file) in drop_paths:
+                    skipped = len(intermediate_json["files"])
+                    gcovs_total += skipped
+                    gcovs_skipped += skipped
+                    del intermediate_json
+                    continue
+
+                intermediate_json_files = processGcovs(
+                    args.cdirectory,
+                    intermediate_json["files"],
+                    intermediate_json["current_working_directory"],
+                    gcov_filter_options
                 )
-                del f
-                if pending_entries >= PARTIAL_REPORT_ENTRY_BUDGET:
-                    base_report = _flushPartial(data_q, base_report)
-                    pending_entries = 0
 
-            gcovs_total += len(intermediate_json["files"])
-            gcovs_skipped += len(intermediate_json["files"]) - len(intermediate_json_files)
-            del intermediate_json_files
-            del intermediate_json
+                for f in intermediate_json_files:
+                    pending_entries += distillSource(
+                        f, base_report["sources"], args.test_name, getattr(args, 'xbranchcoverage', False)
+                    )
+                    del f
+                    if pending_entries >= PARTIAL_REPORT_ENTRY_BUDGET:
+                        base_report = _flushPartial(data_q, base_report)
+                        pending_entries = 0
 
-        p.wait()
+                gcovs_total += len(intermediate_json["files"])
+                gcovs_skipped += len(intermediate_json["files"]) - len(intermediate_json_files)
+                del intermediate_json_files
+                del intermediate_json
+
+            gcov_exit_code = p.wait()
+            readCaptureDiagnostics(final=True)
+            if gcov_exit_code:
+                logging.error(
+                    "gcov exited with status %d while processing the chunk",
+                    gcov_exit_code,
+                )
+            if (gcov_exit_code or saw_fatal_capture_error) and EXIT_CODE == 0:
+                setExitCode("bad_chunk_file")
     finally:
         _cleanup_tmpdir(tmpdir)
         if base_report["sources"]:
