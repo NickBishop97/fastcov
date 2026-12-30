@@ -1040,10 +1040,13 @@ def distillLine(
     else:
         lines[line_number] += count
 
-    # Filter out exceptional branches by default unless requested otherwise
     branches_to_process = line_raw["branches"]
+    if not branches_to_process:
+        return added
+
+    # Filter out exceptional branches by default unless requested otherwise
     if not include_exceptional_branches:
-        branches_to_process = filterExceptionalBranches(line_raw["branches"])
+        branches_to_process = filterExceptionalBranches(branches_to_process)
 
     # Increment all branch counts
     for i, branch in enumerate(branches_to_process):
@@ -1079,16 +1082,21 @@ def distillSource(
         }
         added += 1
 
-    for function in source_raw["functions"]:
-        added += distillFunction(function, sources[source_name][test_name]["functions"])
+    functions_raw = source_raw["functions"]
+    lines_raw = source_raw["lines"]
+    if not functions_raw and not lines_raw:
+        return added
 
-    for line in source_raw["lines"]:
-        added += distillLine(
-            line,
-            sources[source_name][test_name]["lines"],
-            sources[source_name][test_name]["branches"],
-            include_exceptional_branches
-        )
+    test_coverage = sources[source_name][test_name]
+    functions = test_coverage["functions"]
+    lines = test_coverage["lines"]
+    branches = test_coverage["branches"]
+
+    for function in functions_raw:
+        added += distillFunction(function, functions)
+
+    for line in lines_raw:
+        added += distillLine(line, lines, branches, include_exceptional_branches)
     return added
 
 
