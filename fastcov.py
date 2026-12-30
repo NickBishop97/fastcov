@@ -1263,15 +1263,13 @@ def parseAndCombine(paths: List[str]) -> FastcovReport:
         if path.endswith(".json"):
             with open(path) as f:
                 report = cast(FastcovReport, json.load(f))
+            # JSON keys are strings; .info keys are parsed as ints.
+            convertKeysToInt(report)
         elif path.endswith(".info"):
             report = parseInfo(path)
         else:
             logging.error(f"Currently only fastcov .json and lcov .info supported for combine operations, aborting due to {path}...\n")
             sys.exit(EXIT_CODES["unsupported_coverage_format"])
-
-        # In order for sorting to work later when we serialize,
-        # make sure integer keys are int
-        convertKeysToInt(report)
 
         if base_report is None:
             base_report = report
