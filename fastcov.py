@@ -35,7 +35,8 @@ import subprocess
 import multiprocessing
 from pathlib import Path
 from collections.abc import Iterable
-from typing import Dict, List, Set, Tuple, TypedDict, Optional, cast, Any, Final, TextIO
+from itertools import islice
+from typing import Dict, List, Set, Tuple, TypedDict, Optional, cast, Any, Final, TextIO, TypeVar, Literal
 
 # ==================== Type Definitions ====================
 
@@ -1144,49 +1145,105 @@ def distillSource(
     return added
 
 
-def _jsonRecordIsFast(record: TestCoverage) -> bool:
+_JsonKey = TypeVar("_JsonKey", int, str)
+_JsonValue = TypeVar("_JsonValue")
+JsonRecordMode = Literal["small", "batch", "legacy"]
+
+
+def _jsonRecordMode(record: TestCoverage) -> JsonRecordMode:
     if not isinstance(record, dict) or len(record) != 3:
-        return False
+        return "legacy"
     if not all(key in record for key in ("functions", "branches", "lines")):
-        return False
+        return "legacy"
     functions = record["functions"]
     branches = record["branches"]
     lines = record["lines"]
     if not all(isinstance(value, dict) for value in (functions, branches, lines)):
-        return False
-    budget = len(functions) + len(branches) + len(lines)
-    if budget > JSON_RECORD_ENTRY_BUDGET:
-        return False
-    branch_slots = 0
-    for branch_line, branch in branches.items():
-        if not isinstance(branch_line, int) or branch_line.bit_length() > JSON_FAST_INT_BITS:
-            return False
-        if not isinstance(branch, list):
-            return False
-        branch_slots += len(branch)
-        if budget + branch_slots > JSON_RECORD_ENTRY_BUDGET:
-            return False
-        if any(not isinstance(count, int) or count.bit_length() > JSON_FAST_INT_BITS for count in branch):
-            return False
-    function_name_chars = 0
+        return "legacy"
+    slots = len(functions) + len(branches) + len(lines)
+    name_chars = 0
     for function_name, function in functions.items():
-        if not isinstance(function_name, str):
-            return False
-        function_name_chars += len(function_name)
-        if function_name_chars > JSON_FAST_FUNCTION_NAME_CHARS:
-            return False
-        if not isinstance(function, dict) or len(function) != 2:
-            return False
-        if not all(key in function for key in ("start_line", "execution_count")):
-            return False
-        if any(not isinstance(value, int) or value.bit_length() > JSON_FAST_INT_BITS for value in function.values()):
-            return False
-    for line, count in lines.items():
-        if not isinstance(line, int) or line.bit_length() > JSON_FAST_INT_BITS:
-            return False
-        if not isinstance(count, int) or count.bit_length() > JSON_FAST_INT_BITS:
-            return False
-    return True
+        if not isinstance(function_name, str) or len(function_name) > JSON_FAST_FUNCTION_NAME_CHARS:
+            return "legacy"
+        name_chars += len(function_name)
+        if (not isinstance(function, dict)
+                or len(function) != 2
+                or not all(key in function for key in ("start_line", "execution_count"))
+                or any(not isinstance(value, int) or value.bit_length() > JSON_FAST_INT_BITS
+                       for value in function.values())):
+            return "legacy"
+    for branch_line, branch in branches.items():
+        if (not isinstance(branch_line, int)
+                or branch_line.bit_length() > JSON_FAST_INT_BITS
+                or not isinstance(branch, list)):
+            return "legacy"
+        slots += len(branch)
+        if len(branch) + 1 > JSON_RECORD_ENTRY_BUDGET or any(
+                not isinstance(count, int) or count.bit_length() > JSON_FAST_INT_BITS
+                for count in branch):
+            return "legacy"
+    if not all(
+        isinstance(line, int) and line.bit_length() <= JSON_FAST_INT_BITS
+        and isinstance(count, int) and count.bit_length() <= JSON_FAST_INT_BITS
+        for line, count in lines.items()
+    ):
+        return "legacy"
+    if slots <= JSON_RECORD_ENTRY_BUDGET and name_chars <= JSON_FAST_FUNCTION_NAME_CHARS:
+        return "small"
+    return "batch"
+
+
+def _jsonWriteBatchedMap(
+    f: TextIO, values: Dict[_JsonKey, _JsonValue], weighted: bool = False,
+) -> None:
+    f.write("{")
+    first = True
+    items = iter(values.items())
+    if not weighted:
+        while True:
+            flat_batch = dict(islice(items, JSON_RECORD_ENTRY_BUDGET))
+            if not flat_batch:
+                break
+            encoded = json.dumps(flat_batch)
+            f.write(encoded[1:-1] if first else ", " + encoded[1:-1])
+            first = False
+        f.write("}")
+        return
+    pending = next(items, None)
+    while pending is not None:
+        batch: Dict[_JsonKey, _JsonValue] = {}
+        slots = 0
+        name_chars = 0
+        while pending is not None:
+            key, value = pending
+            value_slots = len(value) + 1 if isinstance(value, (list, dict)) else 1
+            value_name_chars = len(key) if isinstance(key, str) else 0
+            if batch and (slots + value_slots > JSON_RECORD_ENTRY_BUDGET
+                          or name_chars + value_name_chars > JSON_FAST_FUNCTION_NAME_CHARS):
+                break
+            batch[key] = value
+            slots += value_slots
+            name_chars += value_name_chars
+            pending = next(items, None)
+        encoded = json.dumps(batch)
+        f.write(encoded[1:-1] if first else ", " + encoded[1:-1])
+        first = False
+    f.write("}")
+
+
+def _jsonWriteBatchedRecord(record: TestCoverage, f: TextIO) -> None:
+    f.write("{")
+    for index, key in enumerate(record):
+        if index:
+            f.write(", ")
+        f.write(json.dumps(key) + ": ")
+        if key == "branches":
+            _jsonWriteBatchedMap(f, record["branches"], weighted=True)
+        elif key == "functions":
+            _jsonWriteBatchedMap(f, record["functions"], weighted=True)
+        else:
+            _jsonWriteBatchedMap(f, record["lines"])
+    f.write("}")
 
 
 def dumpToJson(intermediate: FastcovReport, output: str) -> None:
@@ -1214,8 +1271,11 @@ def dumpToJson(intermediate: FastcovReport, output: str) -> None:
                     f.write(", ")
                 f.write(json.dumps(test_name))
                 f.write(": ")
-                if _jsonRecordIsFast(record):
+                mode = _jsonRecordMode(record)
+                if mode == "small":
                     f.write(json.dumps(record))
+                elif mode == "batch":
+                    _jsonWriteBatchedRecord(record, f)
                 else:
                     json.dump(record, f)
             f.write("}")

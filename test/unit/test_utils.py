@@ -187,10 +187,32 @@ def test_dumpToJson_preserves_stdlib_bytes_for_legacy_and_bounded_records(
                 "branches": {"3": [1, 0]},
             },
             "legacy": {"functions": {"old": None}, "branches": {}, "lines": {}},
+            "legacy-branches": {
+                "functions": {},
+                "branches": {"5": None, "6": 2},
+                "lines": {},
+            },
             "oversized": {
                 "functions": {},
                 "branches": {"1": list(range(8_193))},
                 "lines": {},
+            },
+            "oversized-normal": {
+                "functions": {
+                    f"fn_{index:04d}": {
+                        "execution_count": index % 7,
+                        "start_line": index + 1,
+                    }
+                    for index in reversed(range(3_000))
+                },
+                "branches": {
+                    str(index + 1): [index % 5, 0, (index + 1) % 5]
+                    for index in reversed(range(3_000))
+                },
+                "lines": {
+                    str(index + 1): index % 3
+                    for index in reversed(range(3_000))
+                },
             },
         },
         "/src/following.cpp": {
@@ -209,6 +231,61 @@ def test_dumpToJson_preserves_stdlib_bytes_for_legacy_and_bounded_records(
     fastcov.dumpToJson(combined, str(output))
 
     assert output.read_bytes() == json.dumps(input_payload).encode()
+
+
+def test_dumpToJson_bounds_large_record_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    class BoundedStringIO(StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.write_count = 0
+
+        def write(self, text: str) -> int:
+            assert len(text) <= 131_072
+            self.write_count += 1
+            return super().write(text)
+
+    sink = BoundedStringIO()
+    monkeypatch.setattr(
+        fastcov,
+        "open",
+        lambda *args, **kwargs: nullcontext(sink),
+        raising=False,
+    )
+    line_count = 20_000
+    branch_count = 12_500
+    report: fastcov.FastcovReport = {"sources": {
+        "/src/bounded.cpp": {"bounded-test": {
+            "functions": {
+                f"function_{index:04d}_with_a_distinct_name_that_is_long_enough_{index:04d}": (
+                    {
+                        "start_line": index + 1,
+                        "execution_count": index % 7,
+                    }
+                    if index % 2
+                    else {
+                        "execution_count": index % 7,
+                        "start_line": index + 1,
+                    }
+                )
+                for index in reversed(range(1_500))
+            },
+            "branches": {
+                index + 1: [index % 5, 0, (index + 1) % 5]
+                for index in reversed(range(branch_count))
+            },
+            "lines": {
+                index + 1: index % 3
+                for index in reversed(range(line_count))
+            },
+        }},
+    }}
+
+    fastcov.dumpToJson(report, "bounded.json")
+
+    expected = json.dumps(report)
+    assert len(expected) > 131_072
+    assert sink.getvalue() == expected
+    assert sink.write_count <= 100
 
 
 def test_dumpToLcovInfo_preserves_large_record_order_and_tails(tmp_path: Path) -> None:
