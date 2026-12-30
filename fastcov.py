@@ -655,6 +655,7 @@ def processGcdas(
             incrementCounters(*metrics_q.get())
             continue
         combineReports(base_fastcov, partial)
+        del partial
 
     for p in processes:
         p.join()
