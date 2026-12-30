@@ -1359,6 +1359,7 @@ def parseAndCombine(paths: List[str]) -> FastcovReport:
             logging.info(f"Setting {path} as base report")
         else:
             combineReports(base_report, report)
+            del report
             logging.info(f"Adding {path} to base report")
 
     if base_report is None:
