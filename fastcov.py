@@ -1349,6 +1349,31 @@ def combineReports(base: FastcovReport, overlay: FastcovReport) -> None:
                     base_test_data["functions"][function_name] = func_cov
 
 
+_LCOV_NUMERIC_RUN: Final = re.compile(
+    r"^(?:DA:[0-9]{1,20},[0-9]{1,20}\n)+|"
+    r"^(?:BRDA:[0-9]{1,20},[0-9]{1,20},[0-9]{1,20},[0-9]{1,20}\n)+",
+    re.MULTILINE,
+)
+
+
+def _iterInfoRuns(f: TextIO) -> Iterable[Tuple[bool, str]]:
+    while block := f.read(64 * 1024):
+        end = block.rfind("\n") + 1
+        position = 0
+        for match in _LCOV_NUMERIC_RUN.finditer(block, 0, end):
+            for line in block[position:match.start()].split("\n"):
+                if line:
+                    yield False, line
+            yield True, match.group()
+            position = match.end()
+        for line in block[position:end].split("\n"):
+            if line:
+                yield False, line
+        if end < len(block):
+            # Finish a partial line without exposing its block fragment.
+            yield False, block[end:] + f.readline()
+
+
 def parseInfo(path: str) -> FastcovReport:
     """Parse an lcov .info file into fastcov json."""
     fastcov_json: FastcovReport = {"sources": {}}
@@ -1357,7 +1382,17 @@ def parseInfo(path: str) -> FastcovReport:
         current_test_name: str = ""
         current_sf: str = ""
 
-        for line in f:
+        for is_numeric_run, line in _iterInfoRuns(f):
+            if is_numeric_run:
+                if line.startswith("DA:"):
+                    numbers = map(int, line.replace("DA:", "").replace(",", " ").split())
+                    current_data["lines"].update(zip(numbers, numbers))
+                else:
+                    fields = iter(line.replace("BRDA:", "").replace(",", " ").split())
+                    branches = current_data["branches"]
+                    for line_number, _, _, count_text in zip(fields, fields, fields, fields):
+                        branches.setdefault(int(line_number), []).append(int(count_text))
+                continue
             line = line.strip()
             if line.startswith("DA:"):
                 line_num_str, count_str = line[3:].split(",", maxsplit=1)

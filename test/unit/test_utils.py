@@ -132,6 +132,30 @@ def test_parseInfo_preserves_branch_counts_order_and_final_duplicate_line_count(
     assert coverage["lines"] == {10: 7}
 
 
+def test_parseInfo_preserves_order_across_bounded_numeric_batches_and_long_lines(
+    tmp_path: Path,
+) -> None:
+    block_size = 64 * 1024
+    prefix = "TN:parser-boundary\nSF:/src/boundary.cpp\nDA:2,3\nBRDA:2,0,0,1\n"
+    pad = "ignored:".ljust(block_size - len(prefix) - len("DA:4,") - 1, "x")
+    long_row = "ignored:".ljust(block_size, "x") + "DA:999,999\n"
+    text = (
+        prefix
+        + pad
+        + "\nDA:4,12\n"
+        + long_row
+        + "DA:1,4\nDA:2,8\nBRDA:2,0,1,0\nDA:3,5"
+    )
+    info = tmp_path / "coverage.info"
+    info.write_bytes(text.replace("\n", "\r\n").encode("ascii"))
+
+    report = fastcov.parseInfo(str(info))
+    coverage = report["sources"]["/src/boundary.cpp"]["parser-boundary"]
+
+    assert list(coverage["lines"].items()) == [(2, 8), (4, 12), (1, 4), (3, 5)]
+    assert list(coverage["branches"].items()) == [(2, [1, 0])]
+
+
 def test_dumpToLcovInfo_preserves_empty_branch_totals_and_record_order(tmp_path: Path) -> None:
     report: fastcov.FastcovReport = {"sources": {
         "/src/a.cpp": {
