@@ -122,20 +122,24 @@ This script will convert a provided fastcov JSON file to the Sonar [generic test
 
 This script converts a fastcov lcov tracefile into Cobertura XML that GitLab can read. fastcov writes absolute paths and one record block per test name, which the usual `lcov_cobertura` converter mishandles, so this one merges those blocks and rewrites the paths relative to the repository root.
 
-For a line-only GitLab report, omit branch collection flags and pass the resulting `.info` file directly to the converter:
+For a line-only GitLab report, optionally omit branch collection flags and pass the resulting `.info` file directly to the converter:
 
 ```bash
 $ ./fastcov.py --lcov -o coverage.info
 $ ./utils/fastcov_lcov_to_cobertura.py -i coverage.info -o coverage.xml --root "$CI_PROJECT_DIR" --summary --check
 ```
 
-This is faster when branch coverage is not used. Keep `-b`/`-B` during collection when branch coverage is needed. The converter's `--no-branches` option still parses input branch records but suppresses branch statistics from both the XML and `--summary`.
+This line-only recipe is opt-in: keep `-b`/`-B` whenever the LCOV artifact, downstream XML, or summary needs branch data. `--no-branches` suppresses branch output but still parses branch records.
 
-Use `-C` when combining JSON input, applying extra filtering or rescanning, or producing a reusable combined LCOV report. Otherwise, multiple compatible `.info` files for the same source/build can be passed directly:
+Keep any existing compiler directory (`-c`) and filters regardless of branch flags. To narrow collection, set `COVERAGE_BUILD_DIR` to the actual coverage build directory and add `-d "$COVERAGE_BUILD_DIR"` only when it finds the same relevant `.gcda` inputs (or `.gcno` inputs with `--process-gcno`) without changing source resolution or the relative layout used by `--gcno-directory`.
+
+Use `-C` when any JSON input, fastcov-side filtering, rescan, other combine processing, or a combined LCOV artifact is needed. Otherwise, direct inputs must be distinct, compatible fastcov-generated `.info` shards from the same build with consistent source paths and branch IDs:
 
 ```bash
 $ ./utils/fastcov_lcov_to_cobertura.py -i coverage-part1.info coverage-part2.info -o coverage.xml --root "$CI_PROJECT_DIR" --summary --check
 ```
+
+Use the same converter flags and the same `--timestamp` value in both commands when a byte-for-byte comparison is useful.
 
 The converter's `--compact` option reduces the raw XML artifact size, but does not promise faster conversion.
 
