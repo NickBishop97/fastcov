@@ -15,7 +15,28 @@ SCRIPT_DESCRIPTION = """
 import json
 import time
 import argparse
+import re
 from collections import defaultdict
+from typing import Tuple
+
+# LCOV 2.x: U marks an excluded block. e/f without U are edge types, not exclusions.
+_EXCLUDED_BLOCK = re.compile(r"^[ef]?U[0-9]+$")
+_PADDED_TYPED_BLOCK = re.compile(r"^([ef]?)(0[0-9]+)$")
+
+
+def _branchKey(block: str, branch: str) -> Tuple[str, str]:
+    if len(block) == 2 and block.startswith("0") and block.isascii() and block.isdecimal():
+        block = block.lstrip("0") or "0"
+    elif len(block) > 2:
+        if block.startswith("0") and block.isascii() and block.isdecimal():
+            block = block.lstrip("0") or "0"
+        else:
+            flagged = _PADDED_TYPED_BLOCK.fullmatch(block)
+            if flagged:
+                block = flagged.group(1) + (flagged.group(2).lstrip("0") or "0")
+    if len(branch) > 1 and branch.startswith("0") and branch.isascii() and branch.isdecimal():
+        branch = branch.lstrip("0") or "0"
+    return block, branch
 
 import xml.dom.minidom # For pretty printing
 import xml.etree.ElementTree as ET
@@ -59,14 +80,24 @@ def main():
 
         for test in source.values():
             for name, info in test["functions"].items():
-                ss["function"][name] = ss["function"][name] or bool(info["execution_count"])
+                ss["function"][name] = ss["function"][name] or info["execution_count"] > 0
 
             for line, hits in test["lines"].items():
-                ss["line"][line] = ss["line"][line] or bool(hits)
+                ss["line"][line] = ss["line"][line] or hits > 0
 
             for line, branches in test["branches"].items():
+                metadata = test.get("branch_meta", {}).get(str(line))
                 for i, hits in enumerate(branches):
-                    ss["branch"][line][str(i)] = ss["branch"][line][str(i)] or bool(hits)
+                    if metadata is None:
+                        key = (str(i // 2), str(i))
+                        covered = hits > 0
+                    else:
+                        block, branch, evaluated = metadata[i]
+                        if _EXCLUDED_BLOCK.fullmatch(block):
+                            continue
+                        key = _branchKey(block, branch)
+                        covered = evaluated and hits > 0
+                    ss["branch"][line][key] = ss["branch"][line][key] or covered
 
         for line, covered in ss["line"].items():
             source_line = ET.SubElement(source_file, 'lineToCover')

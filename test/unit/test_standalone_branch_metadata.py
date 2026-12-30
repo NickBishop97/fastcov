@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 
 import pytest
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 REPO = Path(__file__).parents[2]
 FASTCOV = REPO / "fastcov.py"
 SUMMARY = REPO / "utils" / "fastcov_summary.py"
+SONAR = REPO / "utils" / "fastcov_to_sonarqube.py"
 
 
 def write_lcov(path: Path, test_name: str, branch_index: int, taken: int) -> None:
@@ -101,6 +103,57 @@ def test_summary_treats_negative_legacy_counters_as_uncovered(
     assert expected_rate in summary.stdout
 
 
+def test_sonarqube_uses_taken_count_for_evaluated_metadata(tmp_path: Path) -> None:
+    coverage = make_producer_json(tmp_path)
+    output = tmp_path / "coverage.xml"
+    sonar = subprocess.run(
+        [sys.executable, "-B", str(SONAR), str(coverage), "-o", str(output)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert sonar.returncode == 0, sonar.stderr
+    line = ET.parse(output).find("./file/lineToCover")
+    assert line is not None
+    assert line.attrib["branchesToCover"] == "2"
+    assert line.attrib["coveredBranches"] == "1"
+
+
+def test_sonarqube_serializes_negative_legacy_counters_as_uncovered(tmp_path: Path) -> None:
+    coverage = tmp_path / "negative.json"
+    coverage.write_text(
+        json.dumps({
+            "sources": {
+                "/src/example.cpp": {
+                    "negative": {
+                        "functions": {"foo": {"execution_count": -1}},
+                        "lines": {"10": -1},
+                        "branches": {"10": [-1]},
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    output = tmp_path / "negative.xml"
+
+    sonar = subprocess.run(
+        [sys.executable, "-B", str(SONAR), str(coverage), "-o", str(output)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert sonar.returncode == 0
+    line = ET.parse(output).find("./file/lineToCover")
+    assert line is not None
+    assert line.attrib["covered"] == "false"
+    assert line.attrib["coveredBranches"] == "0"
+
+
 def write_flagged_lcov(path: Path) -> None:
     path.write_text(
         "TN:audit\n"
@@ -139,6 +192,24 @@ def test_summary_drops_excluded_blocks_and_keeps_typed_edges(tmp_path: Path) -> 
     assert "branch: 50.0% (1 of 2)" in too_high.stdout
     assert native.returncode == 0
     assert "branch coverage threshold passed" in native.stdout
+
+
+def test_sonarqube_drops_excluded_blocks_and_keeps_typed_edges(tmp_path: Path) -> None:
+    coverage = make_flagged_json(tmp_path)
+    output = tmp_path / "flags.xml"
+    sonar = subprocess.run(
+        [sys.executable, "-B", str(SONAR), str(coverage), "-o", str(output)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert sonar.returncode == 0, sonar.stderr
+    line = ET.parse(output).find("./file/lineToCover")
+    assert line is not None
+    assert line.attrib["branchesToCover"] == "2"
+    assert line.attrib["coveredBranches"] == "1"
 
 
 def write_direct_coverage(path: Path, payload: dict[str, object]) -> None:
@@ -207,6 +278,39 @@ def test_summary_keeps_same_row_duplicate_as_one_edge(tmp_path: Path) -> None:
     assert "branch: 100.0% (1 of 1)" in summary.stdout
 
 
+def test_sonarqube_merges_padded_explicit_ids(tmp_path: Path) -> None:
+    coverage = tmp_path / "padded-sonar.json"
+    write_direct_coverage(coverage, {
+        "counted": {
+            "functions": {},
+            "lines": {"3": 1},
+            "branches": {"3": [1]},
+            "branch_meta": {"3": [["0", "0", True]]},
+        },
+        "padded": {
+            "functions": {},
+            "lines": {"3": 1},
+            "branches": {"3": [0]},
+            "branch_meta": {"3": [["00", "00", True]]},
+        },
+    })
+    output = tmp_path / "padded-sonar.xml"
+
+    sonar = subprocess.run(
+        [sys.executable, "-B", str(SONAR), str(coverage), "-o", str(output)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert sonar.returncode == 0, sonar.stderr
+    line = ET.parse(output).find("./file/lineToCover")
+    assert line is not None
+    assert line.attrib["branchesToCover"] == "1"
+    assert line.attrib["coveredBranches"] == "1"
+
+
 def test_summary_keeps_opaque_and_comma_labels_distinct(tmp_path: Path) -> None:
     coverage = tmp_path / "opaque-summary.json"
     write_direct_coverage(coverage, {
@@ -222,3 +326,36 @@ def test_summary_keeps_opaque_and_comma_labels_distinct(tmp_path: Path) -> None:
 
     assert summary.returncode == 0
     assert "branch: 33.3% (1 of 3)" in summary.stdout
+
+
+def test_legacy_branch_slots_still_union_by_implied_ids(tmp_path: Path) -> None:
+    coverage = tmp_path / "legacy.json"
+    coverage.write_text(
+        json.dumps({
+            "sources": {
+                "/src/example.cpp": {
+                    "covered": {"functions": {}, "lines": {"10": 1}, "branches": {"10": [1]}},
+                    "uncovered": {"functions": {}, "lines": {"10": 0}, "branches": {"10": [0]}},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    summary = run_summary(coverage)
+    assert summary.returncode == 0
+    assert "branch: 100.0% (1 of 1)" in summary.stdout
+
+    output = tmp_path / "legacy.xml"
+    sonar = subprocess.run(
+        [sys.executable, "-B", str(SONAR), str(coverage), "-o", str(output)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert sonar.returncode == 0, sonar.stderr
+    line = ET.parse(output).find("./file/lineToCover")
+    assert line is not None
+    assert line.attrib["branchesToCover"] == "1"
+    assert line.attrib["coveredBranches"] == "1"
