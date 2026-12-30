@@ -5,7 +5,9 @@
     Make sure fastcov internal utils are working as expected
 """
 
+import json
 import os
+import subprocess
 import sys
 from contextlib import nullcontext
 from io import StringIO
@@ -300,6 +302,114 @@ def test_processGcdas_sums_coverage_flushed_in_partials(tmp_path, monkeypatch):
         assert data["lines"] == {1: 2, 2: 0}
         assert data["branches"][2] == [2, 0]
         assert data["functions"]["foo"] == {"start_line": 1, "execution_count": 2}
+
+def test_scan_exclusion_markers_applies_to_every_test_name(tmp_path: Path) -> None:
+    source = tmp_path / "covered.cpp"
+    source.write_text(
+        "int before() { return 1; }\n"
+        "// LCOV_EXCL_START\n"
+        "int excluded() { return 2; }\n"
+        "// LCOV_EXCL_STOP\n"
+        "int after() { return 3; }\n",
+        encoding="utf-8",
+    )
+    input_report = tmp_path / "input.json"
+    input_report.write_text(json.dumps({
+        "sources": {
+            str(source): {
+                "first test": {
+                    "functions": {
+                        "before": {"start_line": 1, "execution_count": 1},
+                        "excluded": {"start_line": 3, "execution_count": 1},
+                        "stop": {"start_line": 4, "execution_count": 1},
+                        "after": {"start_line": 5, "execution_count": 1},
+                    },
+                    "branches": {2: [1, 0], 3: [2, 0], 4: [3, 0], 5: [4, 0]},
+                    "lines": {1: 1, 2: 1, 3: 1, 4: 1, 5: 1},
+                },
+                "second test": {
+                    "functions": {
+                        "before": {"start_line": 1, "execution_count": 2},
+                        "excluded": {"start_line": 3, "execution_count": 2},
+                        "stop": {"start_line": 4, "execution_count": 2},
+                        "after": {"start_line": 5, "execution_count": 2},
+                    },
+                    "branches": {2: [4, 0], 3: [5, 0], 4: [6, 0], 5: [7, 0]},
+                    "lines": {1: 2, 2: 2, 3: 2, 4: 2, 5: 2},
+                },
+            },
+        },
+    }), encoding="utf-8")
+    output_report = tmp_path / "output.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(Path(__file__).parents[2] / "fastcov.py"),
+            "-C",
+            str(input_report),
+            "--scan-exclusion-markers",
+            "-j",
+            "1",
+            "-o",
+            str(output_report),
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=10,
+    )
+
+    result = json.loads(output_report.read_text(encoding="utf-8"))
+    expected = {
+        "first test": {
+            "functions": {"before": {"start_line": 1, "execution_count": 1}, "stop": {"start_line": 4, "execution_count": 1}, "after": {"start_line": 5, "execution_count": 1}},
+            "branches": {"5": [4, 0]},
+            "lines": {"1": 1, "5": 1},
+        },
+        "second test": {
+            "functions": {"before": {"start_line": 1, "execution_count": 2}, "stop": {"start_line": 4, "execution_count": 2}, "after": {"start_line": 5, "execution_count": 2}},
+            "branches": {"5": [7, 0]},
+            "lines": {"1": 2, "5": 2},
+        },
+    }
+    assert result["sources"][str(source)] == expected
+
+
+def test_exclProcessSource_respects_custom_marker_types(tmp_path: Path) -> None:
+    source = tmp_path / "markers.cpp"
+    source.write_text(
+        "int local_skip(); // LOCAL_SKIP\n"
+        "int default_marker(); // LCOV_EXCL_LINE\n"
+        "int unknown_marker(); // LCOV_EXCL_UNKNOWN\n"
+        "int branch_only(); // LCOV_EXCL_BR_LINE\n",
+        encoding="utf-8",
+    )
+    coverage: fastcov.TestCoverage = {
+        "functions": {
+            "local_skip": {"start_line": 1, "execution_count": 1},
+            "default_marker": {"start_line": 2, "execution_count": 2},
+            "unknown_marker": {"start_line": 3, "execution_count": 3},
+            "branch_only": {"start_line": 4, "execution_count": 4},
+        },
+        "branches": {1: [1, 0], 2: [2, 0], 3: [3, 0], 4: [4, 0]},
+        "lines": {1: 1, 2: 2, 3: 3, 4: 4},
+    }
+    sources: dict[str, dict[str, fastcov.TestCoverage]] = {
+        str(source): {"custom test": coverage}
+    }
+
+    assert fastcov.exclProcessSource(
+        sources, str(source), [], [], ["LOCAL_SKIP"], [], "", 0
+    )
+
+    assert coverage["lines"] == {2: 2, 3: 3, 4: 4}
+    assert coverage["branches"] == {2: [2, 0], 3: [3, 0]}
+    assert coverage["functions"] == {
+        "default_marker": {"start_line": 2, "execution_count": 2},
+        "unknown_marker": {"start_line": 3, "execution_count": 3},
+        "branch_only": {"start_line": 4, "execution_count": 4},
+    }
+
 
 def test_processGcdas_keeps_the_partial_that_never_reaches_the_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(fastcov, "PARTIAL_REPORT_ENTRY_BUDGET", 1_000_000)

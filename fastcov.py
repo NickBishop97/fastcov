@@ -19,6 +19,7 @@
         $ genhtml -o code_coverage report.info
 """
 
+from bisect import bisect_right
 import re
 import os
 import sys
@@ -846,62 +847,68 @@ def exclProcessSource(
             if not containsMarker(exclude_line_marker + ["LCOV_EXCL"], f.read()):
                 return False
 
-    start_line = 0
-    end_line = 0
-    for i, line in enumerate(getSourceLines(source_to_open, fallback_encodings), 1):
-        for test_name in fastcov_sources[source]:
-            fastcov_data = fastcov_sources[source][test_name]
+    line_marks: Set[int] = set()
+    branch_marks: Set[int] = set()
+    line_boundaries: List[int] = []
+    function_boundaries: List[int] = []
+    open_start = 0
+    source_lines = getSourceLines(source_to_open, fallback_encodings)
 
-            # Check branch exclusion
-            if (exclude_branches_sw or include_branches_sw) and (i in fastcov_data["branches"]):
-                del_exclude_br = exclude_branches_sw and any(line.lstrip().startswith(e) for e in exclude_branches_sw)
-                del_include_br = include_branches_sw and all(not line.lstrip().startswith(e) for e in include_branches_sw)
-                if del_exclude_br or del_include_br:
-                    del fastcov_data["branches"][i]
+    for i, line in enumerate(source_lines, 1):
+        if any(marker in line for marker in exclude_line_marker):
+            line_marks.add(i)
+        elif "LCOV_EXCL_START" in line:
+            open_start = i
+        elif "LCOV_EXCL_STOP" in line:
+            if open_start:
+                line_boundaries.extend((open_start, i + 1))
+                function_boundaries.extend((open_start, i))
+                open_start = 0
+        elif "LCOV_EXCL_BR_LINE" in line:
+            branch_marks.add(i)
 
-            if not containsMarker(exclude_line_marker + ["LCOV_EXCL"], line):
-                continue
+    def excluded(line_number: int, boundaries: List[int]) -> bool:
+        return bisect_right(boundaries, line_number) % 2 == 1
 
-            # Build line_to_func
-            line_to_func: Dict[int, Set[str]] = {}
-            for func_name in fastcov_data["functions"].keys():
-                func_line = fastcov_data["functions"][func_name]["start_line"]
-                line_to_func.setdefault(func_line, set()).add(func_name)
+    exclude_prefixes = tuple(exclude_branches_sw)
+    include_prefixes = tuple(include_branches_sw)
+    for fastcov_data in fastcov_sources[source].values():
+        for line_number in line_marks:
+            fastcov_data["lines"].pop(line_number, None)
+            fastcov_data["branches"].pop(line_number, None)
+        for line_number in branch_marks:
+            fastcov_data["branches"].pop(line_number, None)
 
-            if any(marker in line for marker in exclude_line_marker):
-                # Safe pop for typed dict keys
-                if "lines" in fastcov_data:
-                    fastcov_data["lines"].pop(i, None)
-                if "branches" in fastcov_data:
-                    fastcov_data["branches"].pop(i, None)
-                for func_name in line_to_func.get(i, set()):
-                    fastcov_data["functions"].pop(func_name, None)
+        if line_boundaries:
+            for line_number in [
+                line_number for line_number in fastcov_data["lines"]
+                if excluded(line_number, line_boundaries)
+            ]:
+                fastcov_data["lines"].pop(line_number)
+            for line_number in [
+                line_number for line_number in fastcov_data["branches"]
+                if excluded(line_number, line_boundaries)
+            ]:
+                fastcov_data["branches"].pop(line_number)
 
-            elif "LCOV_EXCL_START" in line:
-                start_line = i
-            elif "LCOV_EXCL_STOP" in line:
-                end_line = i
-                if not start_line:
-                    end_line = 0
-                    continue
+        if exclude_prefixes or include_prefixes:
+            for line_number in [
+                line_number for line_number in fastcov_data["branches"]
+                if 0 < line_number <= len(source_lines)
+                and (
+                    (exclude_prefixes and source_lines[line_number - 1].lstrip().startswith(exclude_prefixes))
+                    or (include_prefixes and not source_lines[line_number - 1].lstrip().startswith(include_prefixes))
+                )
+            ]:
+                fastcov_data["branches"].pop(line_number)
 
-                # Safe pop for typed dict keys
-                if "lines" in fastcov_data and "branches" in fastcov_data:
-                    for line_num in list(fastcov_data["lines"].keys()):
-                        if start_line <= line_num <= end_line:
-                            fastcov_data["lines"].pop(line_num)
-
-                    for line_num in list(fastcov_data["branches"].keys()):
-                        if start_line <= line_num <= end_line:
-                            fastcov_data["branches"].pop(line_num)
-
-                for line_num in range(start_line, end_line):
-                    for func_name in line_to_func.get(line_num, set()):
-                        fastcov_data["functions"].pop(func_name, None)
-
-                start_line = end_line = 0
-            elif "LCOV_EXCL_BR_LINE" in line:
-                fastcov_data["branches"].pop(i, None)
+        if line_marks or function_boundaries:
+            for func_name in [
+                func_name for func_name, function_data in fastcov_data["functions"].items()
+                if function_data["start_line"] in line_marks
+                or excluded(function_data["start_line"], function_boundaries)
+            ]:
+                fastcov_data["functions"].pop(func_name)
 
     return True
 
