@@ -270,6 +270,164 @@ end_of_record
         self.assertEqual("_ZN3foo3barEi", method.get("name"))
         self.assertEqual("10", method.find("lines/line").get("number"))
 
+    def test_modern_function_aliases_use_their_section_index(self):
+        text = ("SF:/r/one.cpp\nDA:1,1\n"
+                "FNL:0,20\nFNA:0,3,_Z3foov\nFNA:0,2,demangled foo()\n"
+                "end_of_record\n"
+                "SF:/r/two.cpp\nDA:1,1\n"
+                "FNL:0,30\nFNA:0,4,second()\nend_of_record\n")
+        code, err, out = self.convert(text, ["--methods"])
+        self.assertEqual(0, code, err)
+        methods = {
+            (klass.get("filename"), method.get("name")):
+            method.find("lines/line").get("number")
+            for klass in ET.parse(out).getroot().iter("class")
+            for method in klass.iter("method")
+        }
+        self.assertEqual({
+            ("one.cpp", "_Z3foov"): "20",
+            ("one.cpp", "demangled foo()"): "20",
+            ("two.cpp", "second()"): "30",
+        }, methods)
+
+    def test_modern_function_alias_without_leader_is_not_invented(self):
+        text = ("SF:/r/a.cpp\nDA:1,1\nFNA:0,7,orphan alias\nend_of_record\n")
+        code, err, out = self.convert(text, ["--methods"])
+        self.assertEqual(0, code, err)
+        self.assertEqual([], list(ET.parse(out).getroot().iter("method")))
+
+    def test_brda_exception_and_string_labels_count_with_commas(self):
+        text = ("SF:/r/a.cpp\nDA:10,1\n"
+                "BRDA:10,e0,enable,fast path,1\n"
+                "BRDA:10,0,!enable,0\n"
+                "BRDA:10,0,2,0\nend_of_record\n")
+        code, err, out = self.convert(text)
+        self.assertEqual(0, code, err)
+        root = ET.parse(out).getroot()
+        self.assertEqual("3", root.get("branches-valid"))
+        self.assertEqual("1", root.get("branches-covered"))
+        self.assertEqual("33% (1/3)", root.find(".//line").get("condition-coverage"))
+
+    def test_brda_numeric_ids_ignore_zero_padding(self):
+        text = ("SF:/r/a.cpp\nDA:10,1\n"
+                "BRDA:10," + "0" * 5000 + ",01,1\n"
+                "BRDA:10,0,1,0\nend_of_record\n")
+        code, err, out = self.convert(text)
+        self.assertEqual(0, code, err)
+        root = ET.parse(out).getroot()
+        self.assertEqual("1", root.get("branches-valid"))
+        self.assertEqual("1", root.get("branches-covered"))
+
+    def test_excluded_block_markers_leave_the_denominator(self):
+        text = ("SF:/r/a.cpp\nDA:3,1\n"
+                "BRDA:3,0,0,1\n"
+                "BRDA:3,U0,1,0\n"
+                "BRDA:3,eU00,2,1\n"
+                "BRDA:3,fU0,3,0\n"
+                "BRDA:3,f0,2,0\nend_of_record\n")
+        code, err, out = self.convert(text)
+        self.assertEqual(0, code, err)
+        self.assertNotIn("malformed BRDA", err)
+        root = ET.parse(out).getroot()
+        self.assertEqual("2", root.get("branches-valid"))
+        self.assertEqual("1", root.get("branches-covered"))
+        line = root.find(".//line")
+        self.assertEqual("50% (1/2)", line.get("condition-coverage"))
+        self.assertEqual("0.5000", line.get("branch-rate") or root.get("branch-rate"))
+
+    def test_typed_edges_stay_distinct_when_the_numeric_id_is_reused(self):
+        text = ("SF:/r/a.cpp\nDA:3,1\n"
+                "BRDA:3,0,0,1\n"
+                "BRDA:3,e0,0,0\n"
+                "BRDA:3,f0,0,0\nend_of_record\n")
+        code, err, out = self.convert(text)
+        self.assertEqual(0, code, err)
+        root = ET.parse(out).getroot()
+        self.assertEqual("3", root.get("branches-valid"))
+        self.assertEqual("1", root.get("branches-covered"))
+        self.assertEqual("33% (1/3)", root.find(".//line").get("condition-coverage"))
+
+    def test_exclusion_state_conflict_is_fatal(self):
+        text = ("SF:/r/a.cpp\nDA:3,1\n"
+                "BRDA:3,0,0,1\n"
+                "BRDA:3,U0,0,0\nend_of_record\n")
+        code, err, out = self.convert(text)
+        self.assertEqual(1, code)
+        self.assertIn("exclusion mismatch", err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_path_spellings_of_one_file_reject_inverse_exclusion(self):
+        counted = "SF:/r/a.cpp\nDA:3,1\nBRDA:3,0,0,1\nend_of_record\n"
+        unreachable = "SF:/r/./a.cpp\nDA:3,1\nBRDA:3,U0,0,0\nend_of_record\n"
+        for text in (counted + unreachable, unreachable + counted):
+            code, err, out = self.convert(text, ["--check"])
+            self.assertEqual(1, code)
+            self.assertIn("exclusion mismatch", err)
+            self.assertFalse(os.path.exists(out))
+
+    def test_incompatible_revisions_in_one_source_are_rejected_before_output(self):
+        text = ("SF:/r/a.cpp\nVER:build-a\nDA:1,1\nend_of_record\n"
+                "SF:/r/a.cpp\nVER:build-b\nDA:2,1\nend_of_record\n")
+        code, err, out = self.convert(text, ["--check"])
+        self.assertEqual(1, code)
+        self.assertIn("revision", err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_incompatible_checksums_at_one_line_are_rejected_before_existing_output_changes(self):
+        first = write(self.dir, "first.info",
+                      "SF:/r/a.cpp\nVER:build\nDA:1,1,aaa\nend_of_record\n")
+        second = write(self.dir, "second.info",
+                       "SF:/r/a.cpp\nDA:1,2,bbb\nend_of_record\n")
+        out = os.path.join(self.dir, "existing.xml")
+        write(self.dir, "existing.xml", "keep this artifact")
+        code, err, stdout = run_converter(
+            ["-i", first, second, "-o", out, "--root", "/r", "--check"])
+        self.assertEqual(1, code)
+        self.assertIn("checksum", err)
+        with open(out, encoding="utf-8") as handle:
+            self.assertEqual("keep this artifact", handle.read())
+        self.assertEqual("", stdout)
+
+    def test_path_aliases_reject_incompatible_metadata_after_mapping(self):
+        cases = (
+            ("revision", "SF:/r/a.cpp\nVER:build-a\nDA:1,1\nend_of_record\n"
+             "SF:/r/./a.cpp\nVER:build-b\nDA:2,1\nend_of_record\n"),
+            ("checksum", "SF:/r/a.cpp\nDA:1,1,aaa\nend_of_record\n"
+             "SF:/r/./a.cpp\nDA:1,2,bbb\nend_of_record\n"),
+        )
+        for kind, text in cases:
+            with self.subTest(kind=kind):
+                code, err, out = self.convert(text, ["--check"])
+                self.assertEqual(1, code)
+                self.assertIn(kind, err)
+                self.assertFalse(os.path.exists(out))
+
+    def test_path_alias_metadata_only_record_is_checked_when_later_alias_has_lines(self):
+        text = ("SF:/r/./a.cpp\nVER:build-a\nend_of_record\n"
+                "SF:/r/a.cpp\nVER:build-b\nDA:1,1\nend_of_record\n")
+        code, err, out = self.convert(text, ["--check"])
+        self.assertEqual(1, code)
+        self.assertIn("revision", err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_metadata_only_aliases_of_discarded_path_are_ignored(self):
+        text = ("SF:/r/a.cpp\nDA:1,1\nend_of_record\n"
+                "SF:/r/./discarded.cpp\nVER:build-a\nend_of_record\n"
+                "SF:/r//discarded.cpp\nVER:build-b\nend_of_record\n")
+        code, err, out = self.convert(text, ["--check"])
+        self.assertEqual(0, code, err)
+        self.assertEqual(["a.cpp"],
+                         [klass.get("filename") for klass in ET.parse(out).getroot().iter("class")])
+
+    def test_matching_and_unknown_metadata_do_not_conflict(self):
+        text = ("SF:/r/a.cpp\nVER:build\nDA:1,1,aaa\nDA:2,1,bbb\n"
+                "end_of_record\nSF:/r/a.cpp\nVER:build\nDA:1,2,aaa\n"
+                "end_of_record\nSF:/r/b.cpp\nDA:1,1,aaa\nend_of_record\n")
+        code, err, out = self.convert(text, ["--check"])
+        self.assertEqual(0, code, err)
+        self.assertEqual({"a.cpp": {1: 3, 2: 1}, "b.cpp": {1: 1}},
+                         gitlab_view(out))
+
     def test_records_before_any_sf_are_ignored(self):
         code, err, out = self.convert("DA:1,1\nSF:/r/a.cpp\nDA:2,1\nend_of_record\n")
         self.assertEqual(0, code, err)

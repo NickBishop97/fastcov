@@ -158,6 +158,9 @@ TOOL_NAME = "fastcov_lcov_to_cobertura"
 TOOL_VERSION = "1.5.0"
 
 COBERTURA_DTD = "http://cobertura.sourceforge.net/xml/coverage-04.dtd"
+
+# LCOV 2.x block grammar: optional e/f type, then U plus a decimal block id for an unreachable edge.
+_TYPED_BLOCK = re.compile(r"^([ef])?(U)?([0-9]+)$")
 COBERTURA_FORMAT_VERSION = "2.0.3"
 
 GITLAB_MAX_SOURCES = 100
@@ -204,6 +207,7 @@ class Reporter:
         self.quiet = quiet
         self.counts: Dict[str, int] = {}
         self.samples: Dict[str, str] = {}
+        self.fatal: Optional[str] = None
 
     def debug(self, msg: str) -> None:
         if self.verbose:
@@ -215,6 +219,11 @@ class Reporter:
 
     def warn(self, msg: str) -> None:
         sys.stderr.write("warning: %s\n" % msg)
+
+    def fail(self, msg: str) -> None:
+        if self.fatal is None:
+            self.fatal = msg
+            sys.stderr.write("error: %s\n" % msg)
 
     def tally(self, kind: str, sample: str = "", count: int = 1) -> None:
         """Count a recurring problem instead of printing it thousands of times."""
@@ -237,23 +246,61 @@ class Reporter:
 class FileCoverage:
     """Merged coverage for one source file, keyed the way lcov keys it."""
 
-    __slots__ = ("lines", "branches", "functions")
+    __slots__ = ("lines", "branches", "functions", "excluded", "revision", "checksums")
 
     def __init__(self) -> None:
         # line number -> summed hits
         self.lines: Dict[int, int] = {}
         # line number -> {(block, branch) -> summed taken count}
-        self.branches: Dict[int, Dict[Tuple[int, int], int]] = {}
+        self.branches: Dict[int, Dict[Tuple[str, str], int]] = {}
+        self.excluded: Set[Tuple[int, str, str]] = set()
+        self.revision = ""
+        self.checksums: Optional[Dict[int, str]] = None
         # mangled name -> [start_line, summed execution count]
         self.functions: Dict[str, List[int]] = {}
+
+    def note_revision(self, revision: str, source: str, reporter: Reporter) -> None:
+        if revision:
+            if self.revision and self.revision != revision:
+                reporter.fail("source revision mismatch at %s (%s vs %s)"
+                              % (source, self.revision, revision))
+            else:
+                self.revision = revision
+
+    def note_checksum(self, number: int, checksum: str, source: str, reporter: Reporter) -> None:
+        if self.checksums is None:
+            self.checksums = {}
+        existing = self.checksums.get(number)
+        if existing is not None and existing != checksum:
+            reporter.fail("source checksum mismatch at %s:%d (%s vs %s)"
+                          % (source, number, existing, checksum))
+        else:
+            self.checksums[number] = checksum
+
+    def merge_metadata(self, other: "FileCoverage", source: str, reporter: Reporter) -> None:
+        """Apply the metadata compatibility checks to a coalesced source."""
+        self.note_revision(other.revision, source, reporter)
+        if other.checksums:
+            for number, checksum in other.checksums.items():
+                self.note_checksum(number, checksum, source, reporter)
 
     def add_line(self, number: int, hits: int) -> None:
         self.lines[number] = self.lines.get(number, 0) + hits
 
-    def add_branch(self, number: int, block: int, branch: int, taken: int) -> None:
+    def add_branch(self, number: int, block: str, branch: str, taken: int) -> None:
         per_line = self.branches.setdefault(number, {})
         key = (block, branch)
         per_line[key] = per_line.get(key, 0) + taken
+
+    def note_excluded(self, number: int, block: str, branch: str) -> bool:
+        """Remember an excluded edge. False when that same edge is already counted."""
+        if (block, branch) in self.branches.get(number, {}):
+            return False
+        self.excluded.add((number, block, branch))
+        return True
+
+    def exclusion_conflict(self, number: int, block: str, branch: str) -> bool:
+        return (number, block, branch) in self.excluded
 
     def add_function(self, name: str, start_line: Optional[int], hits: Optional[int]) -> None:
         entry = self.functions.setdefault(name, [0, 0])
@@ -363,6 +410,7 @@ def parse_lcov_file(
     records = 0
     first_line = True
     test_names: List[str] = []
+    function_lines: Dict[int, Optional[int]] = {}
 
     try:
         for raw_line in stream:
@@ -393,6 +441,7 @@ def parse_lcov_file(
                 continue
 
             if head == "SF":
+                function_lines = {}
                 current_sf = rest.strip()
                 if not current_sf:
                     reporter.tally("empty SF records ignored")
@@ -419,25 +468,42 @@ def parse_lcov_file(
                 hits = _parse_count(fields[1], reporter)
                 if number is None or hits is None:
                     continue
+                if len(fields) > 2:
+                    checksum = fields[2].strip()
+                    if checksum:
+                        current.note_checksum(number, checksum, current_sf, reporter)
                 current.add_line(number, hits)
 
             elif head == "BRDA":
-                fields = rest.split(",")
-                if len(fields) < 4:
+                first, separator, remainder = rest.partition(",")
+                block, separator2, remainder = remainder.partition(",")
+                branch, separator3, taken_raw = remainder.rpartition(",")
+                if not separator or not separator2 or not separator3:
                     reporter.tally("malformed BRDA records ignored", line[:60])
                     continue
-                number = _parse_line_number(fields[0], reporter)
+                number = _parse_line_number(first, reporter)
                 if number is None:
                     continue
-                block = _parse_count(fields[1], reporter)
-                branch = _parse_count(fields[2], reporter)
-                if block is None or branch is None:
-                    # Coercing an unreadable id to 0 would key every such record
-                    # to the same arm and sum counts that belong to different
-                    # branches, so drop the record instead.
+                block = block.strip()
+                typed = _TYPED_BLOCK.fullmatch(block)
+                if typed is not None:
+                    kind, excluded, block_digits = typed.groups()
+                    block = (kind or "") + (block_digits.lstrip("0") or "0")
+                else:
+                    excluded = None
+                    block_id = _parse_count(block, reporter)
+                    if block_id is None:
+                        reporter.tally("malformed BRDA records ignored", line[:60])
+                        continue
+                    block = str(block_id)
+                branch = branch.strip()
+                if not branch:
                     reporter.tally("malformed BRDA records ignored", line[:60])
                     continue
-                taken_raw = fields[-1].strip()
+                if branch.isascii() and branch.isdecimal():
+                    branch = branch.lstrip("0") or "0"
+                taken_raw = taken_raw.strip()
+
                 if taken_raw == "-":
                     # lcov: the enclosing block was never entered.
                     taken = 0
@@ -446,7 +512,46 @@ def parse_lcov_file(
                     if parsed is None:
                         continue
                     taken = parsed
+                if excluded:
+                    if not current.note_excluded(number, block, branch):
+                        reporter.fail(
+                            "BRDA exclusion mismatch at %s:%d block %s branch %s"
+                            % (current_sf, number, block, branch)
+                        )
+                    continue
+                if current.exclusion_conflict(number, block, branch):
+                    reporter.fail(
+                        "BRDA exclusion mismatch at %s:%d block %s branch %s"
+                        % (current_sf, number, block, branch)
+                    )
                 current.add_branch(number, block, branch, taken)
+
+            elif head == "FNL":
+                fields = rest.split(",")
+                if len(fields) < 2:
+                    reporter.tally("malformed FNL records ignored", line[:60])
+                    continue
+                index = _parse_count(fields[0], reporter)
+                start = _parse_line_number(fields[1], reporter)
+                if index is None or start is None:
+                    continue
+                function_lines[index] = start
+
+            elif head == "FNA":
+                index_text, separator, remainder = rest.partition(",")
+                if not separator:
+                    reporter.tally("malformed FNA records ignored", line[:60])
+                    continue
+                index = _parse_count(index_text, reporter)
+                count_text, separator, name = remainder.partition(",")
+                if index is None or not separator or index not in function_lines:
+                    reporter.tally("malformed FNA records ignored", line[:60])
+                    continue
+                hits = _parse_count(count_text, reporter)
+                name = name.strip()
+                if hits is None or not name:
+                    continue
+                current.add_function(name, function_lines[index], hits)
 
             elif head == "FN":
                 # fastcov 1.16: FN:<start>,<name>.  lcov 2.x: FN:<start>,<end>,<name>.
@@ -477,8 +582,15 @@ def parse_lcov_file(
                     continue
                 current.add_function(name, None, hits)
 
-            elif head in ("LF", "LH", "BRF", "BRH", "FNF", "FNH", "VER", "FNL", "FNA"):
-                # Redundant summaries (recomputed) and lcov 2.x extensions.
+            elif head == "VER":
+                revision = rest.strip()
+                if revision:
+                    current.note_revision(revision, current_sf, reporter)
+                if reporter.fatal:
+                    continue
+
+            elif head in ("LF", "LH", "BRF", "BRH", "FNF", "FNH"):
+                # Redundant summaries (recomputed).
                 continue
 
             else:
@@ -1080,6 +1192,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except OSError as exc:
             sys.stderr.write("error: cannot read %s: %s\n" % (path, exc.strerror or exc))
             return 1
+        if reporter.fatal:
+            return 1
 
     if not raw_files:
         sys.stderr.write("error: no SF records found in %s\n" % ", ".join(args.inputs))
@@ -1089,6 +1203,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         args.realpath, reporter)
 
     merged: Dict[str, FileCoverage] = {}
+    pending_revisions: Dict[str, List[str]] = {}
     filtered = 0
     filtered_sample = ""
     empty = 0
@@ -1107,18 +1222,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not filtered_sample:
                 filtered_sample = relative
             continue
-        if not coverage.lines:
-            # GitLab skips a <class> with no <line> children anyway.
-            empty += 1
-            continue
         existing = merged.get(relative)
         if existing is None:
+            if not coverage.lines:
+                if coverage.revision:
+                    pending_revisions.setdefault(relative, []).append(coverage.revision)
+                # GitLab skips a <class> with no <line> children anyway.
+                empty += 1
+                continue
+            for revision in pending_revisions.pop(relative, []):
+                coverage.note_revision(revision, relative, reporter)
+                if reporter.fatal:
+                    return 1
             merged[relative] = coverage
         else:
             # Two absolute paths collapsed onto one repo path: merge, matching
             # the summing GitLab would do across duplicate <class> elements.
+            existing.merge_metadata(coverage, relative, reporter)
+            if reporter.fatal:
+                return 1
+            if not coverage.lines:
+                continue
             for number, hits in coverage.lines.items():
                 existing.add_line(number, hits)
+            clash = None
+            if coverage.excluded:
+                for number, block, branch in coverage.excluded:
+                    if not existing.note_excluded(number, block, branch):
+                        clash = (number, block, branch)
+                        break
+            if clash is None and existing.excluded:
+                for number, per_line in coverage.branches.items():
+                    for block, branch in per_line:
+                        if existing.exclusion_conflict(number, block, branch):
+                            clash = (number, block, branch)
+                            break
+                    if clash is not None:
+                        break
+            if clash is not None:
+                number, block, branch = clash
+                reporter.fail(
+                    "BRDA exclusion mismatch at %s:%d block %s branch %s"
+                    % (relative, number, block, branch)
+                )
+                return 1
             for number, per_line in coverage.branches.items():
                 for (block, branch), taken in per_line.items():
                     existing.add_branch(number, block, branch, taken)
