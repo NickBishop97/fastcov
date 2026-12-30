@@ -265,7 +265,8 @@ class DiffParser:
 
         diff_metadata = self.parseDiffFile(diff_file, diff_base_dir, fallback_encodings)
 
-        logging.debug(f"Include only next files: {list(diff_metadata.keys())}")
+        if logging.getLogger().isEnabledFor(logging.DEBUG):
+            logging.debug("Include only next files: %s", list(diff_metadata.keys()))
 
         excluded_files_count = 0
         excluded_lines_count = 0
@@ -274,7 +275,7 @@ class DiffParser:
             diff_lines = diff_metadata.get(source)
             if not diff_lines:
                 excluded_files_count += 1
-                logging.debug(f"Exclude {source} according to diff file")
+                logging.debug("Exclude %s according to diff file", source)
                 fastcov_json["sources"].pop(source)
                 continue
 
@@ -297,7 +298,7 @@ class DiffParser:
 
             if len(fastcov_json["sources"][source]) == 0:
                 excluded_files_count += 1
-                logging.debug(f"Exclude {source} file as it has no lines due to diff filter")
+                logging.debug("Exclude %s file as it has no lines due to diff filter", source)
                 fastcov_json["sources"].pop(source)
 
         logging.info(f"Excluded {excluded_files_count} files and {excluded_lines_count} lines according to diff file")
@@ -406,7 +407,7 @@ def getFilteredCoverageFiles(coverage_files: List[str], exclude: List[str]) -> L
     def excludeGcda(gcda: str) -> bool:
         for ex in exclude:
             if ex in gcda:
-                logging.debug(f"Omitting {gcda} due to '--exclude-gcda {ex}'")
+                logging.debug("Omitting %s due to '--exclude-gcda %s'", gcda, ex)
                 return False
         return True
 
@@ -434,7 +435,8 @@ def findCoverageFiles(
         coverage_files = globCoverageFiles(cwd, coverage_type)
 
     logging.info(f"Found {len(coverage_files)} coverage files ({coverage_type})")
-    logging.debug("Coverage files found:\n    %s", "\n    ".join(coverage_files))
+    if logging.getLogger().isEnabledFor(logging.DEBUG):
+        logging.debug("Coverage files found:\n    %s", "\n    ".join(coverage_files))
     return coverage_files
 
 
@@ -664,26 +666,31 @@ def shouldFilterSource(source: str, gcov_filter_options: GcovFilterOptions) -> b
     # If explicit sources were passed, check for match
     if gcov_filter_options["sources"]:
         if source not in gcov_filter_options["sources"]:
-            logging.debug(f"Filtering coverage for '{source}' due to option '--source-files'")
+            logging.debug("Filtering coverage for '%s' due to option '--source-files'", source)
             return True
 
     # Check exclude filter
     for ex in gcov_filter_options["exclude"]:
         if ex in source:
-            logging.debug(f"Filtering coverage for '{source}' due to option '--exclude {ex}'")
+            logging.debug("Filtering coverage for '%s' due to option '--exclude %s'", source, ex)
             return True
 
     # Check exclude-glob filter
     for ex_glob in gcov_filter_options["exclude_glob"]:
         if fnmatch.fnmatch(source, ex_glob):
-            logging.debug(f"Filtering coverage for '{source}' due to option '--exclude-glob {ex_glob}'")
+            logging.debug("Filtering coverage for '%s' due to option '--exclude-glob %s'", source, ex_glob)
             return True
 
     # Check include filter
     if gcov_filter_options["include"]:
         included = any(inc in source for inc in gcov_filter_options["include"])
         if not included:
-            logging.debug(f"Filtering coverage for '{source}' due to option '--include {' '.join(gcov_filter_options['include'])}'")
+            if logging.getLogger().isEnabledFor(logging.DEBUG):
+                logging.debug(
+                    "Filtering coverage for '%s' due to option '--include %s'",
+                    source,
+                    ' '.join(gcov_filter_options['include'])
+                )
             return True
 
     return False
@@ -716,7 +723,7 @@ def processGcov(
         return
 
     files.append(gcov_with_abs)
-    logging.debug(f"Accepted coverage for '{gcov_with_abs['file_abs']}'")
+    logging.debug("Accepted coverage for '%s'", gcov_with_abs['file_abs'])
 
 
 def processGcovs(
@@ -1321,11 +1328,12 @@ def getGcovCoverage(args: argparse.Namespace) -> FastcovReport:
 
     # Summarize processing results
     logging.info(f"Processed {GCOVS_TOTAL - GCOVS_SKIPPED} .gcov files ({GCOVS_TOTAL} total, {GCOVS_SKIPPED} skipped)")
-    logging.debug(
-    "Final report will contain coverage for the following %d source files:\n    %s",
-    len(fastcov_json['sources']),
-    "\n    ".join(fastcov_json['sources'])
-)
+    if logging.getLogger().isEnabledFor(logging.DEBUG):
+        logging.debug(
+            "Final report will contain coverage for the following %d source files:\n    %s",
+            len(fastcov_json['sources']),
+            "\n    ".join(fastcov_json['sources'])
+        )
 
     return fastcov_json
 
