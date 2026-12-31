@@ -122,7 +122,23 @@ This script is useful for 2 purposes. It can be used to print out a coverage sum
 
 - [fastcov_to_sonarqube](utils/fastcov_to_sonarqube.py)
 
-This script will convert a provided fastcov JSON file to the Sonar [generic test coverage](https://docs.sonarqube.org/latest/analysis/generic-test/) XML format.
+This script converts fastcov JSON to UTF-8 Sonar Generic Coverage XML v1. It writes `sonarqube_coverage.xml` by default in its current working directory. If that directory is the analysis project base, configure `sonar.coverageReportPaths=sonarqube_coverage.xml`; otherwise use a report path relative to the project base or an absolute path.
+
+Without `--root`, paths are left as supplied and no source checkout is required.
+
+`--root` is the local Sonar analysis project base (`sonar.projectBaseDir` when configured), not a child module in a project-wide scan. `$CI_PROJECT_DIR` is valid only when it is that analysis base. Relative input paths must already be relative to the project base; `--root` does not add a child-module prefix.
+
+For coverage collected in a different CI workspace, use the old absolute project base with `--strip-prefix`:
+
+```bash
+$ ./utils/fastcov_to_sonarqube.py coverage.json --root "$CI_PROJECT_DIR" --strip-prefix /old/build/project
+```
+
+Here `/old/build/project` is the old absolute project base, so `--strip-prefix` maps `/old/build/project/app/src/demo.c` to `app/src/demo.c`, not `src/demo.c`.
+
+`--strip-prefix` requires `--root` and can be repeated. In this mode the converter merges aliases into one project-relative path and checks that the source is present under the root and the line numbers fit. This does not check the scanner's analysis exclusions. In either mode, a countable branch line with no line-hit record after merging is rejected rather than guessed.
+
+See SonarQube's [Generic Test Coverage](https://docs.sonarsource.com/sonarqube-server/analyzing-source-code/test-coverage/generic-test-data#generic-test-coverage) documentation for the XML format.
 
 - [fastcov_lcov_to_cobertura](utils/fastcov_lcov_to_cobertura.py)
 
